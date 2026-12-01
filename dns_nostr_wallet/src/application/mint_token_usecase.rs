@@ -1,0 +1,538 @@
+use crate::domain::blockchain_port::{BlockchainError, BlockchainPort};
+use crate::domain::dns_nostr_wallet::WalletError;
+use crate::domain::name_token_wallet_repository::{
+    NameTokenWalletRepository, WalletRepositoryError,
+};
+use crate::domain::sync_service::{SyncService, SyncServiceError};
+use bitcoin::{Amount, Network, Txid};
+use dns_nostr_token::label::{InvalidLabel, Label};
+use std::fmt;
+use std::sync::Arc;
+
+/// Use case: validate a DNS label, sync the wallet, check local duplicate labels,
+/// estimate fee rate, build/verify/sign/broadcast a DNS-Nostr Token mint transaction,
+/// and atomically persist both pre-broadcast sync state and post-broadcast token state.
+pub struct MintTokenUsecase {
+    network: Network,
+    repository: Arc<dyn NameTokenWalletRepository>,
+    blockchain: Arc<dyn BlockchainPort>,
+    sync_service: Arc<SyncService>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MintTokenUsecaseError {
+    InvalidLabel(InvalidLabel),
+    WalletNotFound,
+    NetworkMismatch {
+        configured: Network,
+        stored: Network,
+    },
+    LabelAlreadyMinted(Label),
+    InsufficientFunds {
+        needed: Amount,
+        available: Amount,
+        immature: Amount,
+    },
+    Blockchain(BlockchainError),
+    Sync(SyncServiceError),
+    Wallet(String),
+    BroadcastSucceededButPersistFailed {
+        txid: Txid,
+        reason: String,
+    },
+}
+
+impl MintTokenUsecase {
+    pub fn new(
+        network: Network,
+        repository: Arc<dyn NameTokenWalletRepository>,
+        blockchain: Arc<dyn BlockchainPort>,
+        sync_service: Arc<SyncService>,
+    ) -> Self {
+        Self {
+            network,
+            repository,
+            blockchain,
+            sync_service,
+        }
+    }
+
+    pub fn execute(&self, label: &str) -> Result<Txid, MintTokenUsecaseError> {
+        let label = Label::new(label).map_err(MintTokenUsecaseError::InvalidLabel)?;
+
+        let mut wallet = self
+            .repository
+            .load()?
+            .ok_or(MintTokenUsecaseError::WalletNotFound)?;
+        if wallet.network() != self.network {
+            return Err(MintTokenUsecaseError::NetworkMismatch {
+                configured: self.network,
+                stored: wallet.network(),
+            });
+        }
+
+        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        // Save #1 preserves sync progress (including confirmations and mempool evictions)
+        // before fee estimation, transaction building, or broadcast.
+        self.repository.save(&mut wallet)?;
+
+        if wallet.has_active_token_for_label(&label) {
+            return Err(MintTokenUsecaseError::LabelAlreadyMinted(label));
+        }
+
+        let fee_rate = self.blockchain.estimate_fee_rate()?;
+        let prepared = wallet.build_and_sign_mint_transaction(label, fee_rate)?;
+        let txid = self.blockchain.broadcast(&prepared.transaction)?;
+
+        wallet.record_broadcasted_mint(prepared, crate::application::unix_timestamp_now());
+        self.repository.save(&mut wallet).map_err(|error| {
+            MintTokenUsecaseError::BroadcastSucceededButPersistFailed {
+                txid,
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(txid)
+    }
+}
+
+impl From<BlockchainError> for MintTokenUsecaseError {
+    fn from(error: BlockchainError) -> Self {
+        Self::Blockchain(error)
+    }
+}
+
+impl From<SyncServiceError> for MintTokenUsecaseError {
+    fn from(error: SyncServiceError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+impl From<WalletRepositoryError> for MintTokenUsecaseError {
+    fn from(error: WalletRepositoryError) -> Self {
+        Self::Wallet(error.to_string())
+    }
+}
+
+impl From<WalletError> for MintTokenUsecaseError {
+    fn from(error: WalletError) -> Self {
+        match error {
+            WalletError::InsufficientFunds {
+                needed,
+                available,
+                immature,
+            } => Self::InsufficientFunds {
+                needed,
+                available,
+                immature,
+            },
+            WalletError::LabelAlreadyMinted(label) => Self::LabelAlreadyMinted(label),
+            other => Self::Wallet(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for MintTokenUsecaseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLabel(error) => write!(formatter, "invalid DNS label: {error}"),
+            Self::WalletNotFound => write!(
+                formatter,
+                "no wallet found; run `wallet create` or `wallet import` first"
+            ),
+            Self::NetworkMismatch { configured, stored } => write!(
+                formatter,
+                "configured network ({configured}) does not match stored wallet network ({stored})"
+            ),
+            Self::LabelAlreadyMinted(label) => {
+                write!(formatter, "label `{label}` is already minted in this wallet")
+            }
+            Self::InsufficientFunds {
+                needed,
+                available,
+                immature,
+            } => write!(
+                formatter,
+                "insufficient funds: needed {needed}, available {available}, immature {immature}"
+            ),
+            Self::Blockchain(error) => write!(formatter, "{error}"),
+            Self::Sync(error) => write!(formatter, "{error}"),
+            Self::Wallet(error) => write!(formatter, "{error}"),
+            Self::BroadcastSucceededButPersistFailed { txid, reason } => write!(
+                formatter,
+                "transaction {txid} was broadcast, but persisting local wallet state failed: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MintTokenUsecaseError {}
+
+#[cfg(test)]
+mod test_mint_token_usecase {
+    use super::*;
+    use crate::adapters::sqlite_name_token_wallet_repository::SqliteNameTokenWalletRepository;
+    use crate::domain::blockchain_port::FakeBlockchain;
+    use crate::domain::dns_nostr_token_output::TokenOutputStatus;
+    use crate::domain::dns_nostr_wallet::DnsNostrWallet;
+    use bip39::Mnemonic;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Block, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode,
+        TxOut, Witness,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon abandon abandon about";
+
+    struct CountingRepository {
+        inner: Arc<dyn NameTokenWalletRepository>,
+        load_calls: AtomicUsize,
+        save_calls: AtomicUsize,
+    }
+
+    impl CountingRepository {
+        fn new(inner: Arc<dyn NameTokenWalletRepository>) -> Self {
+            Self {
+                inner,
+                load_calls: AtomicUsize::new(0),
+                save_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn load_calls(&self) -> usize {
+            self.load_calls.load(Ordering::SeqCst)
+        }
+
+        fn save_calls(&self) -> usize {
+            self.save_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl NameTokenWalletRepository for CountingRepository {
+        fn create(
+            &self,
+            mnemonic: &Mnemonic,
+            wallet: &mut DnsNostrWallet,
+        ) -> Result<(), WalletRepositoryError> {
+            self.inner.create(mnemonic, wallet)
+        }
+
+        fn save(&self, wallet: &mut DnsNostrWallet) -> Result<(), WalletRepositoryError> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.save(wallet)
+        }
+
+        fn load(&self) -> Result<Option<DnsNostrWallet>, WalletRepositoryError> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.load()
+        }
+    }
+
+    struct FailOnNthSaveRepository {
+        inner: Arc<dyn NameTokenWalletRepository>,
+        fail_on_call: usize,
+        save_calls: AtomicUsize,
+    }
+
+    impl FailOnNthSaveRepository {
+        fn new(inner: Arc<dyn NameTokenWalletRepository>, fail_on_call: usize) -> Self {
+            Self {
+                inner,
+                fail_on_call,
+                save_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl NameTokenWalletRepository for FailOnNthSaveRepository {
+        fn create(
+            &self,
+            mnemonic: &Mnemonic,
+            wallet: &mut DnsNostrWallet,
+        ) -> Result<(), WalletRepositoryError> {
+            self.inner.create(mnemonic, wallet)
+        }
+
+        fn save(&self, wallet: &mut DnsNostrWallet) -> Result<(), WalletRepositoryError> {
+            let call = self.save_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == self.fail_on_call {
+                return Err(WalletRepositoryError::Storage("simulated disk full".into()));
+            }
+            self.inner.save(wallet)
+        }
+
+        fn load(&self) -> Result<Option<DnsNostrWallet>, WalletRepositoryError> {
+            self.inner.load()
+        }
+    }
+
+    fn init_wallet(funding_amount: Option<Amount>) -> Arc<dyn NameTokenWalletRepository> {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = Mnemonic::parse(MNEMONIC).unwrap();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        if let Some(amount) = funding_amount {
+            let addr = wallet.reveal_next_bitcoin_address().address;
+            let genesis = wallet.latest_checkpoint().block_id();
+            let tx = Transaction {
+                version: TxVersion::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x33; 32]),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: amount,
+                    script_pubkey: addr.script_pubkey(),
+                }],
+            };
+            let block = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: genesis.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_001,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 1,
+                },
+                txdata: vec![tx],
+            };
+            wallet.apply_block_connected_to(&block, 1, genesis).unwrap();
+            repo.save(&mut wallet).unwrap();
+        }
+
+        Arc::new(repo)
+    }
+
+    #[test]
+    fn invalid_label_fails_fast_with_zero_db_or_rpc_calls() {
+        let repo = Arc::new(CountingRepository::new(init_wallet(None)));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        );
+
+        let err = use_case.execute("Bad_Label").unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::InvalidLabel(InvalidLabel::InvalidCharacter)
+        );
+        assert_eq!(repo.load_calls(), 0);
+        assert_eq!(repo.save_calls(), 0);
+        assert_eq!(blockchain.sync_calls(), 0);
+        assert_eq!(blockchain.estimate_fee_rate_calls(), 0);
+        assert_eq!(blockchain.broadcast_calls(), 0);
+    }
+
+    #[test]
+    fn fails_without_wallet_or_on_network_mismatch() {
+        let empty_repo: Arc<dyn NameTokenWalletRepository> =
+            Arc::new(SqliteNameTokenWalletRepository::in_memory().unwrap());
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let err = MintTokenUsecase::new(
+            Network::Regtest,
+            empty_repo,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        )
+        .execute("alice")
+        .unwrap_err();
+        assert_eq!(err, MintTokenUsecaseError::WalletNotFound);
+
+        let regtest_repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let err = MintTokenUsecase::new(
+            Network::Bitcoin,
+            regtest_repo,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        )
+        .execute("alice")
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::NetworkMismatch {
+                configured: Network::Bitcoin,
+                stored: Network::Regtest,
+            }
+        );
+        assert_eq!(blockchain.sync_calls(), 0);
+    }
+
+    #[test]
+    fn insufficient_funds_leaves_derivation_index_and_token_outputs_unchanged() {
+        let repo = init_wallet(None);
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let err = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        )
+        .execute("alice")
+        .unwrap_err();
+        assert!(matches!(err, MintTokenUsecaseError::InsufficientFunds { .. }));
+        assert_eq!(blockchain.broadcast_calls(), 0);
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.next_token_derivation_index(), 0);
+        assert!(reloaded.token_outputs().is_empty());
+    }
+
+    #[test]
+    fn rejects_local_duplicate_before_fee_estimation_and_allows_remint_after_eviction() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        );
+
+        let tx1 = use_case.execute("alice").unwrap();
+        assert_eq!(blockchain.estimate_fee_rate_calls(), 1);
+        assert_eq!(blockchain.broadcast_calls(), 1);
+
+        // Duplicate mint fails before estimate_fee_rate!
+        let err = use_case.execute("alice").unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
+        );
+        assert_eq!(blockchain.estimate_fee_rate_calls(), 1);
+        assert_eq!(blockchain.broadcast_calls(), 1);
+
+        // Simulate mempool eviction during next sync -> remint succeeds at index 1.
+        blockchain.set_sync_hook(move |wallet| {
+            wallet.apply_evicted_txs(vec![(tx1, 1_700_000_500)]);
+            Ok(())
+        });
+        let tx2 = use_case.execute("alice").unwrap();
+        assert_ne!(tx1, tx2);
+        assert_eq!(blockchain.broadcast_calls(), 2);
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.next_token_derivation_index(), 2);
+        assert_eq!(reloaded.token_outputs().len(), 2);
+        assert!(matches!(
+            reloaded.token_outputs()[0].status,
+            TokenOutputStatus::Evicted { .. }
+        ));
+        assert_eq!(reloaded.token_outputs()[1].status, TokenOutputStatus::Pending);
+        assert_eq!(reloaded.token_outputs()[1].derivation_index, 1);
+    }
+
+    #[test]
+    fn failed_broadcast_preserves_sync_progress_without_advancing_token_index_or_change() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        blockchain.set_sync_hook(|wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_002,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 2,
+                },
+                txdata: vec![],
+            };
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        blockchain.set_broadcast_error(Some(BlockchainError::Broadcast("scriptpubkey".into())));
+
+        let err = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        )
+        .execute("alice")
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::Blockchain(BlockchainError::Broadcast("scriptpubkey".into()))
+        );
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.latest_checkpoint().height(), 2);
+        assert_eq!(reloaded.next_token_derivation_index(), 0);
+        assert!(reloaded.token_outputs().is_empty());
+        assert!(reloaded.unconfirmed_txids().is_empty());
+        assert_eq!(reloaded.spendable_balance(), Amount::from_btc(1.0).unwrap());
+    }
+
+    #[test]
+    fn post_broadcast_save_failure_returns_broadcast_succeeded_but_persist_failed() {
+        let inner_repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let failing_repo: Arc<dyn NameTokenWalletRepository> =
+            Arc::new(FailOnNthSaveRepository::new(inner_repo, 2));
+        let blockchain = Arc::new(FakeBlockchain::new());
+
+        let err = MintTokenUsecase::new(
+            Network::Regtest,
+            failing_repo,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        )
+        .execute("alice")
+        .unwrap_err();
+
+        let broadcasted = blockchain.broadcasted_txs();
+        assert_eq!(broadcasted.len(), 1);
+        let expected_txid = broadcasted[0].compute_txid();
+        match err {
+            MintTokenUsecaseError::BroadcastSucceededButPersistFailed { txid, reason } => {
+                assert_eq!(txid, expected_txid);
+                assert!(reason.contains("simulated disk full"), "{reason}");
+            }
+            other => panic!("expected BroadcastSucceededButPersistFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sequential_mints_spend_trusted_pending_change_and_persist_both_tokens() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        );
+
+        let tx1 = use_case.execute("alice").unwrap();
+        let tx2 = use_case.execute("bob").unwrap();
+        assert_ne!(tx1, tx2);
+
+        let broadcasted = blockchain.broadcasted_txs();
+        assert_eq!(broadcasted.len(), 2);
+        assert_eq!(
+            broadcasted[1].input[0].previous_output,
+            OutPoint { txid: tx1, vout: 1 }
+        );
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.next_token_derivation_index(), 2);
+        assert_eq!(reloaded.token_outputs().len(), 2);
+        assert_eq!(reloaded.token_outputs()[0].derivation_index, 0);
+        assert_eq!(reloaded.token_outputs()[1].derivation_index, 1);
+    }
+}

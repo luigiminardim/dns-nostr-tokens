@@ -4,9 +4,10 @@
 > `name_token` and `dns_nostr_token` (domain libraries), `dns_nostr_server`,
 > `dns_nostr_wallet`, and `end_to_end` crates. The wallet supports BIP39 seed
 > creation/import, BIP 84 Bitcoin Core RPC sync, receive addresses, balance
-> checks, and sending Bitcoin; Name-Token operations (mint/update/revoke and
-> Token UTXO scanning) are not built yet. All guidance below applies to **what
-> is built today**.
+> checks, sending Bitcoin, and DNS-Nostr Token minting (`wallet token-mint
+> <label>`); token update/transfer/revoke/listing commands and historical Token
+> UTXO scanning on `wallet import` are not built yet. All guidance below applies
+> to **what is built today**.
 
 > **Agent orchestration rules** (workflow, core principles, behavioral guardrails)
 > are defined in [`.agents/rules/agent-orchestration.md`](.agents/rules/agent-orchestration.md)
@@ -55,8 +56,9 @@ end_to_end       ──▶ dns_nostr_server, dns_nostr_token, name_token
 ```
 
 Dependencies point inward; `main.rs` in each binary crate is the composition
-root. The wallet supports Standard UTXO (BIP 84) sync, balance, and send
-operations against Bitcoin Core RPC; do not add Name-Token operations or Token
+root. The wallet supports Standard UTXO (BIP 84) sync, balance, send, and
+DNS-Nostr Token minting (`wallet token-mint <label>`) against Bitcoin Core RPC;
+do not add token update/transfer/revoke/listing commands or historical Token
 UTXO scanning unless explicitly asked.
 
 ### Subdirectories & Contracts
@@ -129,9 +131,9 @@ just test                                       # offline workspace unit tests (
 just test-e2e                                   # run self-contained full-stack E2E suite (starts Docker + spawns dns_nostr_server)
 just containers-up                              # start bitcoin-core (regtest) + nostr-relay and wait until healthy
 just containers-down                            # stop containers (preserves Docker volumes)
-just containers-reset                           # stop containers, wipe Docker volumes, and delete server SQLite DB
+just containers-reset                           # stop containers, wipe Docker volumes, delete server SQLite DB, and clear .data/
 just serve                                      # run dns_nostr_server (UDP :1053 by default)
-just wallet create | import [WORDS...] | address | balance | send <address> <btc> # run dns_nostr_wallet CLI
+just wallet create | import [WORDS...] | address | balance | send <address> <btc> | token-mint <label> # run dns_nostr_wallet CLI
 just bitcoin-cli <args...>                      # pass-through to regtest bitcoin-cli inside bitcoin-core container
 just miner-address                              # print a regtest address from the local miner wallet
 just miner-balance                              # print the spendable BTC balance of the local miner wallet
@@ -188,4 +190,4 @@ just dns-query <label> [type]                   # query local dns_nostr_server v
 - **Nostr**: inspect relay events with [nostrdebug.com](https://nostrdebug.com/) on `ws://localhost:8080`.
 - **Bitcoin RPC**: `just bitcoin-cli <command>`.
 - **SQLite state**: the server persists to `./data/name-tokens.sqlite` (WAL mode, gitignored); delete `./data/name-tokens.sqlite*` to force a full resync.
-- **One-time migration / full local reset**: if upgrading from the legacy `regtest_node/` volume or resetting local regtest + SQLite state from scratch, run `just containers-reset`.
+- **One-time migration / full local reset**: if upgrading from the legacy `regtest_node/` volume or resetting local regtest, server SQLite, and `.data/` wallet state from scratch, run `just containers-reset`.

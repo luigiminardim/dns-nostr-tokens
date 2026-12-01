@@ -1,3 +1,5 @@
+use std::fmt;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Label(String);
 
@@ -9,6 +11,25 @@ pub enum InvalidLabel {
     TrailingHyphen,
     InvalidCharacter,
 }
+
+impl fmt::Display for InvalidLabel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(formatter, "label must not be empty"),
+            Self::TooLong => write!(formatter, "label must be at most 63 characters"),
+            Self::InvalidStartCharacter => {
+                write!(formatter, "label must start with a lowercase ASCII letter")
+            }
+            Self::TrailingHyphen => write!(formatter, "label must not end with a hyphen"),
+            Self::InvalidCharacter => write!(
+                formatter,
+                "label must contain only lowercase ASCII letters, digits, or hyphens"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidLabel {}
 
 impl Label {
     pub fn new(s: &str) -> Result<Self, InvalidLabel> {
@@ -48,8 +69,8 @@ impl Label {
     }
 }
 
-impl std::fmt::Display for Label {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
 }
@@ -84,5 +105,26 @@ mod test_label {
 
         let long_label = "a".repeat(64);
         assert_eq!(Label::new(&long_label), Err(InvalidLabel::TooLong));
+    }
+
+    #[test]
+    fn test_invalid_label_display_all_variants() {
+        assert_eq!(InvalidLabel::Empty.to_string(), "label must not be empty");
+        assert_eq!(
+            InvalidLabel::TooLong.to_string(),
+            "label must be at most 63 characters"
+        );
+        assert_eq!(
+            InvalidLabel::InvalidStartCharacter.to_string(),
+            "label must start with a lowercase ASCII letter"
+        );
+        assert_eq!(
+            InvalidLabel::TrailingHyphen.to_string(),
+            "label must not end with a hyphen"
+        );
+        assert_eq!(
+            InvalidLabel::InvalidCharacter.to_string(),
+            "label must contain only lowercase ASCII letters, digits, or hyphens"
+        );
     }
 }

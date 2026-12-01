@@ -23,15 +23,17 @@ impl std::error::Error for WalletRepositoryError {}
 
 /// Synchronous persistence port for storing and loading `DnsNostrWallet`.
 pub trait NameTokenWalletRepository {
-    /// Atomically persists a newly created or imported wallet and its mnemonic,
-    /// clearing the wallet's staged `ChangeSet` only after the storage transaction commits.
+    /// Atomically persists a newly created or imported wallet (`dns_nostr_wallet`,
+    /// BDK `ChangeSet`, and any staged `dns_nostr_token_outputs`), clearing all staged
+    /// changes in memory only after the storage transaction commits.
     fn create(
         &self,
         mnemonic: &Mnemonic,
         wallet: &mut DnsNostrWallet,
     ) -> Result<(), WalletRepositoryError>;
 
-    /// Atomically persists the wallet's staged `ChangeSet`, clearing it in memory
+    /// Atomically persists the wallet's staged changes across `dns_nostr_wallet`,
+    /// BDK `ChangeSet`, and `dns_nostr_token_outputs`, clearing them in memory
     /// only after the storage transaction commits.
     fn save(&self, wallet: &mut DnsNostrWallet) -> Result<(), WalletRepositoryError>;
 
