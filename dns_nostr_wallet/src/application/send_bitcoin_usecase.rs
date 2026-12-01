@@ -8,7 +8,6 @@ use bitcoin::{Address, Amount, Denomination, Network, Txid};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Use case: validate recipient and amount, sync the wallet, estimate fee rate, build/sign/broadcast
 /// a transaction, and persist both pre-broadcast sync state and post-broadcast spend state.
@@ -87,7 +86,7 @@ impl SendBitcoinUsecase {
         let tx = wallet.build_and_sign_transaction(recipient, amount, fee_rate)?;
         let txid = self.blockchain.broadcast(&tx)?;
 
-        wallet.record_broadcasted_transaction(tx, Self::unix_timestamp_now());
+        wallet.record_broadcasted_transaction(tx, crate::application::unix_timestamp_now());
         self.repository.save(&mut wallet).map_err(|error| {
             SendBitcoinUsecaseError::BroadcastSucceededButPersistFailed {
                 txid,
@@ -123,13 +122,6 @@ impl SendBitcoinUsecase {
             return Err(SendBitcoinUsecaseError::DustAmount { amount, minimum });
         }
         Ok(amount)
-    }
-
-    fn unix_timestamp_now() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
     }
 }
 

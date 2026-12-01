@@ -4,7 +4,7 @@ use bitcoin::{
     hex::{Case, DisplayHex, FromHex},
     BlockHash, OutPoint,
 };
-use name_token::{Bytes, Label, NameToken, NameTokenEvent, NameTokenRepository};
+use name_token::{Label, NameToken, NameTokenEvent, NameTokenRepository};
 use std::{
     fmt,
     path::Path,
@@ -124,7 +124,8 @@ impl SqliteNameTokenRepository {
         let events: Vec<NameTokenEvent> =
             serde_json::from_str(&events_json).expect("Failed to parse events JSON");
         NameToken::new(
-            Label::from(Bytes::from_hex(&label_hex).expect("Invalid label hex")),
+            Label::try_from(Vec::<u8>::from_hex(&label_hex).expect("Invalid label hex"))
+                .expect("Invalid label length"),
             events,
         )
     }
@@ -389,5 +390,23 @@ mod test_sqlite_name_token_repository {
         assert!(indexes
             .iter()
             .any(|name| name == "idx_name_tokens_last_outpoint"));
+    }
+
+    #[tokio::test]
+    async fn deserializes_pre_existing_events_json_integer_array_format() {
+        let legacy_events_json = r#"[{"Minted":{"position":{"block_id":{"height":1,"hash":"0000000000000000000000000000000000000000000000000000000000000000"},"blockindex":0,"outpoint":"0000000000000000000000000000000000000000000000000000000000000000:0"},"inscription":{"label":[97,108,105,99,101],"sections":[{"protocol":[100,110,115,45,110,111,115,116,114],"arguments":[[1,2,3,4]]}]}}}]"#;
+
+        let events: Vec<NameTokenEvent> = serde_json::from_str(legacy_events_json)
+            .expect("pre-existing events_json integer-array encoding must deserialize");
+        let label = Label::try_from(b"alice".as_slice()).unwrap();
+        let token = NameToken::new(label.clone(), events);
+
+        let repository = SqliteNameTokenRepository::in_memory().unwrap();
+        repository
+            .save_block_updates(BlockHash::all_zeros(), 1, &[token.clone()])
+            .await;
+
+        let loaded = repository.get_name_tokens_by_label(&label).await;
+        assert_eq!(loaded, vec![token]);
     }
 }

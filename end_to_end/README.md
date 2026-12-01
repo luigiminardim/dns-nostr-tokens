@@ -8,7 +8,7 @@ Workspace binary crate providing self-contained black-box end-to-end verificatio
   - Binary target (`src/main.rs`): fail-fast E2E composition root wiring `utils/`, `dns_nostr_server_e2e/`, and `dns_nostr_wallet_e2e/` — see [`./src/README.md`](./src/README.md).
   - Shared utilities (`src/utils/`): `E2eConfig`, `JustCommand`, `RegtestBitcoinClient`, and `scenario_runner` — see [`./src/utils/README.md`](./src/utils/README.md).
   - Server suite (`src/dns_nostr_server_e2e/`): 5 sequential black-box DNS scenarios across 4 Name-Token lifecycle feature folders (`lookup_e2e/`, `mint_e2e/`, `update_e2e/`, `revoke_e2e/`) with server-local helpers in `utils/` — see [`./src/dns_nostr_server_e2e/README.md`](./src/dns_nostr_server_e2e/README.md).
-  - Wallet suite (`src/dns_nostr_wallet_e2e/`): 13 sequential atomic black-box CLI scenarios across 5 feature folders (`create_e2e/`, `import_e2e/`, `address_e2e/`, `balance_e2e/`, `send_e2e/`) with wallet-local helpers in `utils/` — see [`./src/dns_nostr_wallet_e2e/README.md`](./src/dns_nostr_wallet_e2e/README.md).
+  - Wallet suite (`src/dns_nostr_wallet_e2e/`): 16 sequential atomic black-box CLI scenarios across 6 feature folders (`create_e2e/`, `import_e2e/`, `address_e2e/`, `balance_e2e/`, `send_e2e/`, `token_e2e/`) with wallet-local helpers in `utils/` — see [`./src/dns_nostr_wallet_e2e/README.md`](./src/dns_nostr_wallet_e2e/README.md).
 
 ## Invariants
 - `cargo test --workspace` / `just test` compiles the entire `end_to_end` binary crate and runs its offline co-located unit tests with zero Docker or network dependencies and without executing `main()`.

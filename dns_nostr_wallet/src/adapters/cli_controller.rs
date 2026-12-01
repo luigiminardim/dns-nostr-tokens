@@ -4,6 +4,7 @@ use crate::application::get_receive_address_usecase::{
     GetReceiveAddressUsecase, GetReceiveAddressUsecaseError,
 };
 use crate::application::import_wallet_usecase::{ImportWalletUsecase, ImportWalletUsecaseError};
+use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
 use bitcoin::Denomination;
 use clap::{Parser, Subcommand};
@@ -44,6 +45,11 @@ pub enum WalletCommand {
         /// Amount to send in BTC (decimal, up to 8 decimal places)
         amount_btc: String,
     },
+    /// Mint a new DNS-Nostr Token for a DNS label
+    TokenMint {
+        /// DNS label to mint (RFC-1034 lowercase ASCII)
+        label: String,
+    },
 }
 
 #[derive(Debug)]
@@ -53,6 +59,7 @@ pub enum CliControllerError {
     GetReceiveAddress(GetReceiveAddressUsecaseError),
     GetBalance(GetBalanceUsecaseError),
     SendBitcoin(SendBitcoinUsecaseError),
+    MintToken(MintTokenUsecaseError),
     ReadingStdin(io::ErrorKind),
 }
 
@@ -63,6 +70,7 @@ pub struct CliController {
     get_receive_address: GetReceiveAddressUsecase,
     get_balance: GetBalanceUsecase,
     send_bitcoin: SendBitcoinUsecase,
+    mint_token: MintTokenUsecase,
 }
 
 impl CliController {
@@ -72,6 +80,7 @@ impl CliController {
         get_receive_address: GetReceiveAddressUsecase,
         get_balance: GetBalanceUsecase,
         send_bitcoin: SendBitcoinUsecase,
+        mint_token: MintTokenUsecase,
     ) -> Self {
         Self {
             create_wallet,
@@ -79,6 +88,7 @@ impl CliController {
             get_receive_address,
             get_balance,
             send_bitcoin,
+            mint_token,
         }
     }
 
@@ -106,6 +116,7 @@ impl CliController {
                 address,
                 amount_btc,
             } => self.send(&address, &amount_btc),
+            WalletCommand::TokenMint { label } => self.mint_token(&label),
         }
     }
 
@@ -142,6 +153,11 @@ impl CliController {
 
     fn send(&self, address: &str, amount_btc: &str) -> Result<String, CliControllerError> {
         let txid = self.send_bitcoin.execute(address, amount_btc)?;
+        Ok(txid.to_string())
+    }
+
+    fn mint_token(&self, label: &str) -> Result<String, CliControllerError> {
+        let txid = self.mint_token.execute(label)?;
         Ok(txid.to_string())
     }
 
@@ -184,6 +200,12 @@ impl From<SendBitcoinUsecaseError> for CliControllerError {
     }
 }
 
+impl From<MintTokenUsecaseError> for CliControllerError {
+    fn from(error: MintTokenUsecaseError) -> Self {
+        Self::MintToken(error)
+    }
+}
+
 impl fmt::Display for CliControllerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -192,6 +214,7 @@ impl fmt::Display for CliControllerError {
             Self::GetReceiveAddress(error) => write!(formatter, "{error}"),
             Self::GetBalance(error) => write!(formatter, "{error}"),
             Self::SendBitcoin(error) => write!(formatter, "{error}"),
+            Self::MintToken(error) => write!(formatter, "{error}"),
             Self::ReadingStdin(kind) => write!(formatter, "could not read stdin: {kind}"),
         }
     }
@@ -265,7 +288,13 @@ mod test_cli_controller {
                 Arc::clone(&blockchain),
                 Arc::clone(&sync_service),
             ),
-            SendBitcoinUsecase::new(network, repository, blockchain, sync_service),
+            SendBitcoinUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&sync_service),
+            ),
+            MintTokenUsecase::new(network, repository, blockchain, sync_service),
         )
     }
 
@@ -312,6 +341,12 @@ mod test_cli_controller {
                 amount_btc: "0.25".into(),
             })
         );
+        assert_eq!(
+            parse(&["wallet", "token-mint", "alice"]).unwrap(),
+            wallet_command(WalletCommand::TokenMint {
+                label: "alice".into(),
+            })
+        );
     }
 
     #[test]
@@ -320,6 +355,9 @@ mod test_cli_controller {
         assert!(parse(&["wallet", "address", "--index", "0"]).is_err());
         assert!(parse(&["wallet", "send", REGTEST_EXTERNAL_0, "0.25", "--yes"]).is_err());
         assert!(parse(&["wallet", "send", REGTEST_EXTERNAL_0, "0.25", "--fee-rate", "2"]).is_err());
+        assert!(parse(&["wallet", "token", "mint", "alice"]).is_err());
+        assert!(parse(&["wallet", "token-mint", "alice", "--yes"]).is_err());
+        assert!(parse(&["wallet", "token-mint", "alice", "--fee-rate", "2"]).is_err());
         assert!(parse(&["nonsense"]).is_err());
     }
 
@@ -515,5 +553,88 @@ mod test_cli_controller {
         for output in [imported, address] {
             assert!(!output.contains("abandon"), "{output}");
         }
+    }
+
+    #[test]
+    fn token_mint_formats_bare_txid_and_propagates_errors() {
+        let repository = in_memory_repository();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let ctrl = controller_for(
+            Network::Regtest,
+            Arc::clone(&repository),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+        );
+
+        let invalid_err = run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenMint {
+                label: "Bad_Label".into(),
+            }),
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid_err,
+            CliControllerError::MintToken(MintTokenUsecaseError::InvalidLabel(_))
+        ));
+
+        run(
+            &ctrl,
+            wallet_command(WalletCommand::Import { mnemonic: vec![] }),
+            MNEMONIC,
+        )
+        .unwrap();
+
+        blockchain.set_sync_hook(|wallet| {
+            let addr = wallet.reveal_next_bitcoin_address().address;
+            let genesis = wallet.latest_checkpoint().block_id();
+            let fund_tx = Transaction {
+                version: TxVersion::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x88; 32]),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_btc(1.0).unwrap(),
+                    script_pubkey: addr.script_pubkey(),
+                }],
+            };
+            let block1 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: genesis.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_001,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 1,
+                },
+                txdata: vec![fund_tx],
+            };
+            wallet
+                .apply_block_connected_to(&block1, 1, genesis)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        assert_eq!(
+            run(&ctrl, wallet_command(WalletCommand::Balance), "").unwrap(),
+            "1"
+        );
+        blockchain.set_sync_hook(|_| Ok(()));
+
+        let txid = run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenMint {
+                label: "alice".into(),
+            }),
+            "",
+        )
+        .unwrap();
+        assert_eq!(txid.len(), 64);
+        assert!(txid.chars().all(|c| c.is_ascii_hexdigit()), "{txid}");
     }
 }

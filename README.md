@@ -39,8 +39,8 @@ based on these Name-Tokens.
 
 - **Seed & Key Management (implemented)**: Create or import a BIP39 seed phrase, derive BIP 84 receive addresses, and deterministically derive Name-Token P2PKH addresses and per-label Nostr keys.
 - **Standard Bitcoin Wallet Functions (implemented)**: Sync Standard UTXOs (BIP 84) with Bitcoin Core over JSON-RPC, check spendable balance, and send Bitcoin (`wallet create | import | address | balance | send <address> <btc>`).
-- **DNS-Nostr Name-Token** creation and management (planned):
-  - Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (representing labels for subdomains).
+- **DNS-Nostr Name-Token Minting (implemented)**: Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (`wallet token-mint <label>`), embedding `<label>` and its derived Nostr public key in a P2PKH-locked Token UTXO isolated from Standard UTXOs.
+- **DNS-Nostr Name-Token Management (planned)**:
   - Update the Nostr public key associated with a _DNS-Nostr Name-Token_, effectively changing the owner of the DNS records in the Nostr Network, which requires creating a new inscription.
   - Transfer ownership of _DNS-Nostr Name-Tokens_ to other wallets.
   - Revoke _DNS-Nostr Name-Tokens_.
@@ -54,7 +54,7 @@ based on these Name-Tokens.
 
 ### Wallet CLI (work in progress)
 
-Seed management, BIP 84 blockchain sync, receive addresses, balance queries, and Bitcoin sends are available. Domain and architectural details
+Seed management, BIP 84 blockchain sync, receive addresses, balance queries, Bitcoin sends, and DNS-Nostr Token minting are available. Domain and architectural details
 are in [`docs/domain.md`](docs/domain.md) and [`dns_nostr_wallet/README.md`](dns_nostr_wallet/README.md).
 
 ```bash
@@ -63,6 +63,7 @@ cargo run -p dns_nostr_wallet -- wallet import <WORDS...>          # or pipe the
 cargo run -p dns_nostr_wallet -- wallet address                    # next BIP 84 receive address
 cargo run -p dns_nostr_wallet -- wallet balance                    # spendable balance in BTC
 cargo run -p dns_nostr_wallet -- wallet send <ADDRESS> <BTC>       # sign and broadcast a Bitcoin transfer
+cargo run -p dns_nostr_wallet -- wallet token-mint <LABEL>         # mint a DNS-Nostr Token on Bitcoin
 ```
 
 Configuration is read from `DNS_NOSTR_NETWORK` (`regtest` by default, `testnet`,

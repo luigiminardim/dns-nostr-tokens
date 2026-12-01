@@ -29,10 +29,11 @@ containers-up:
 containers-down:
     docker compose down
 
-# Stop containers, wipe Docker volumes, and delete the local server SQLite database
+# Stop containers, wipe Docker volumes, delete local server SQLite DB, and clear .data/
 containers-reset:
     docker compose down -v
     rm -f "${DNS_NOSTR_DB_PATH:-./data/name-tokens.sqlite}" "${DNS_NOSTR_DB_PATH:-./data/name-tokens.sqlite}-wal" "${DNS_NOSTR_DB_PATH:-./data/name-tokens.sqlite}-shm"
+    rm -rf ./.data
 
 # Pass-through to regtest bitcoin-cli inside the bitcoin-core container
 [positional-arguments]

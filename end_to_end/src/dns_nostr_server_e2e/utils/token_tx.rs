@@ -2,17 +2,13 @@ use crate::utils::regtest_bitcoin::RegtestBitcoinClient;
 use bitcoin::{
     absolute::LockTime,
     hashes::Hash,
-    opcodes::{
-        all::{OP_CHECKSIG, OP_DUP, OP_ENDIF, OP_EQUALVERIFY, OP_HASH160, OP_IF, OP_NOP},
-        OP_FALSE,
-    },
     script::{Builder, PushBytesBuf},
     secp256k1::{Message, Secp256k1, SecretKey},
     sighash::{EcdsaSighashType, SighashCache},
     transaction, Address, Amount, CompressedPublicKey, Network, OutPoint, PubkeyHash, ScriptBuf,
     Sequence, Transaction, TxIn, TxOut, Txid, Witness,
 };
-use dns_nostr_token::label::Label;
+use dns_nostr_token::{dns_nostr_token::DnsNostrToken, label::Label};
 use rand::RngCore;
 
 #[derive(Debug, Clone)]
@@ -30,28 +26,9 @@ pub fn build_token_script_pubkey(
     nostr_pubkey: &nostr_sdk::PublicKey,
     owner_pubkey_hash: &PubkeyHash,
 ) -> ScriptBuf {
-    let label_bytes = PushBytesBuf::try_from(label.as_bytes().to_vec())
-        .expect("valid DNS label is at most 63 bytes");
-    let pubkey_bytes = PushBytesBuf::try_from(nostr_pubkey.to_bytes().to_vec())
-        .expect("Nostr pubkey is 32 bytes");
-    let pubkey_hash_bytes = PushBytesBuf::try_from(owner_pubkey_hash.as_byte_array().to_vec())
-        .expect("PubkeyHash is 20 bytes");
-
-    Builder::new()
-        .push_opcode(OP_FALSE)
-        .push_opcode(OP_IF)
-        .push_slice(b"name")
-        .push_slice(&label_bytes)
-        .push_opcode(OP_NOP)
-        .push_slice(b"dns-nostr")
-        .push_slice(&pubkey_bytes)
-        .push_opcode(OP_ENDIF)
-        .push_opcode(OP_DUP)
-        .push_opcode(OP_HASH160)
-        .push_slice(&pubkey_hash_bytes)
-        .push_opcode(OP_EQUALVERIFY)
-        .push_opcode(OP_CHECKSIG)
-        .into_script()
+    DnsNostrToken::new(label.clone(), *nostr_pubkey)
+        .to_script_pubkey(&ScriptBuf::new_p2pkh(owner_pubkey_hash))
+        .expect("valid DNS-Nostr P2PKH token script")
 }
 
 pub struct TokenTxClient<'a> {

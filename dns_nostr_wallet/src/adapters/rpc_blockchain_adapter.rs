@@ -63,6 +63,23 @@ impl RpcBlockchainAdapter {
         )
     }
 
+    fn format_broadcast_error(error: &bitcoincore_rpc::Error) -> String {
+        const RPC_VERIFY_REJECTED: i32 = -26;
+        let base = error.to_string();
+        if matches!(
+            error,
+            bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(rpc_error))
+                if rpc_error.code == RPC_VERIFY_REJECTED
+                    && rpc_error.message.to_ascii_lowercase().contains("scriptpubkey")
+        ) {
+            format!(
+                "{base} (hint: bare Name-Token inscription scripts are non-standard and require Bitcoin Core `-acceptnonstdtxn=1` on regtest)"
+            )
+        } else {
+            base
+        }
+    }
+
     fn btc_per_kvb_to_fee_rate(amount: Amount) -> FeeRate {
         FeeRate::from_sat_per_kwu(amount.to_sat().div_ceil(4))
     }
@@ -204,7 +221,7 @@ impl BlockchainPort for RpcBlockchainAdapter {
         let client = self.client()?;
         client
             .send_raw_transaction(tx)
-            .map_err(|error| BlockchainError::Broadcast(error.to_string()))
+            .map_err(|error| BlockchainError::Broadcast(Self::format_broadcast_error(&error)))
     }
 }
 
@@ -319,5 +336,38 @@ mod test_rpc_blockchain_adapter {
         let display = err.to_string();
         assert!(display.contains(&expected.to_string()), "{display}");
         assert!(display.contains(&actual.to_string()), "{display}");
+    }
+
+    #[test]
+    fn format_broadcast_error_appends_acceptnonstdtxn_hint_only_for_minus_26_scriptpubkey() {
+        let scriptpubkey_rejection = bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(
+            jsonrpc::error::RpcError {
+                code: -26,
+                message: "scriptpubkey".to_string(),
+                data: None,
+            },
+        ));
+        let formatted = RpcBlockchainAdapter::format_broadcast_error(&scriptpubkey_rejection);
+        assert!(formatted.contains("-acceptnonstdtxn=1"), "{formatted}");
+
+        let dust_rejection = bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(
+            jsonrpc::error::RpcError {
+                code: -26,
+                message: "dust".to_string(),
+                data: None,
+            },
+        ));
+        let formatted_dust = RpcBlockchainAdapter::format_broadcast_error(&dust_rejection);
+        assert!(
+            !formatted_dust.contains("-acceptnonstdtxn=1"),
+            "{formatted_dust}"
+        );
+
+        let transport = bitcoincore_rpc::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        let formatted_io = RpcBlockchainAdapter::format_broadcast_error(&transport);
+        assert!(!formatted_io.contains("-acceptnonstdtxn=1"), "{formatted_io}");
     }
 }

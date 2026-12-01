@@ -1,17 +1,20 @@
+use crate::domain::dns_nostr_token_output::{DnsNostrTokenOutput, TokenOutputStatus};
 use crate::domain::dns_nostr_wallet::DnsNostrWallet;
 use crate::domain::key_derivation_policy::KeyDerivationPolicy;
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use bdk_wallet::chain::Merge;
+use bdk_wallet::chain::{BlockId, Merge};
 use bdk_wallet::rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use bdk_wallet::{ChangeSet, KeychainKind};
 use bip39::Mnemonic;
 use bitcoin::bip32::Xpriv;
+use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, TxOut, Txid};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Mutex;
 
 enum Storage {
@@ -22,14 +25,16 @@ enum Storage {
 /// SQLite-backed implementation of `NameTokenWalletRepository`.
 ///
 /// Supports lazy path-backed operation (`open`) and injected-connection testing (`new`, `in_memory`).
-/// Executes all writes across the `dns_nostr_wallet` mnemonic table and BDK's `bdk_*`
-/// `ChangeSet` tables inside a single `rusqlite::Transaction`, and clears the wallet's
-/// staged `ChangeSet` only after `Transaction::commit()` succeeds.
+/// Executes all writes across `dns_nostr_wallet`, `dns_nostr_token_outputs`, and BDK's `bdk_*`
+/// `ChangeSet` tables inside a single `rusqlite::Transaction`, and clears staged changes on
+/// `DnsNostrWallet` only after `Transaction::commit()` succeeds.
 pub struct SqliteNameTokenWalletRepository {
     storage: Storage,
 }
 
 impl SqliteNameTokenWalletRepository {
+    const HARDENED_INDEX_BOUND: u32 = 0x8000_0000;
+
     pub fn open(db_path: PathBuf) -> Self {
         Self {
             storage: Storage::Path(db_path),
@@ -56,7 +61,28 @@ impl SqliteNameTokenWalletRepository {
         tx.execute(
             "CREATE TABLE IF NOT EXISTS dns_nostr_wallet (
                 id INTEGER PRIMARY KEY CHECK (id = 0),
-                mnemonic TEXT NOT NULL
+                mnemonic TEXT NOT NULL,
+                next_token_derivation_index INTEGER NOT NULL DEFAULT 0
+                    CHECK (next_token_derivation_index >= 0 AND next_token_derivation_index <= 2147483648)
+            )",
+            [],
+        )?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS dns_nostr_token_outputs (
+                txid CHAR(64) NOT NULL,
+                vout INTEGER NOT NULL CHECK (vout >= 0),
+                value_sat INTEGER NOT NULL CHECK (value_sat >= 0),
+                script_pubkey BLOB NOT NULL,
+                derivation_index INTEGER NOT NULL
+                    CHECK (derivation_index >= 0 AND derivation_index < 2147483648),
+                block_height INTEGER NULL CHECK (block_height IS NULL OR block_height >= 0),
+                block_hash CHAR(64) NULL,
+                blockindex INTEGER NULL CHECK (blockindex IS NULL OR blockindex >= 0),
+                evicted_at INTEGER NULL CHECK (evicted_at IS NULL OR evicted_at >= 0),
+                PRIMARY KEY (txid, vout),
+                CHECK ((block_height IS NULL) = (block_hash IS NULL)
+                   AND (block_height IS NULL) = (blockindex IS NULL)),
+                CHECK (block_height IS NULL OR evicted_at IS NULL)
             )",
             [],
         )?;
@@ -71,21 +97,208 @@ impl SqliteNameTokenWalletRepository {
 
     fn map_read_error(error: bdk_wallet::rusqlite::Error) -> WalletRepositoryError {
         let message = error.to_string();
-        if message.contains("no such table") {
+        if message.contains("no such table") || message.contains("no such column") {
             WalletRepositoryError::CorruptedState(message)
         } else {
             WalletRepositoryError::Storage(message)
         }
     }
 
-    fn select_mnemonic(tx: &Transaction<'_>) -> Result<Option<String>, WalletRepositoryError> {
+    fn select_wallet_row(
+        tx: &Transaction<'_>,
+    ) -> Result<Option<(String, i64)>, WalletRepositoryError> {
         tx.query_row(
-            "SELECT mnemonic FROM dns_nostr_wallet WHERE id = 0",
+            "SELECT mnemonic, next_token_derivation_index FROM dns_nostr_wallet WHERE id = 0",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(Self::map_read_error)
+    }
+
+    fn upsert_token_output(
+        tx: &Transaction<'_>,
+        output: &DnsNostrTokenOutput,
+    ) -> Result<(), WalletRepositoryError> {
+        let (block_height, block_hash, blockindex, evicted_at) = match output.status {
+            TokenOutputStatus::Pending => (None, None, None, None),
+            TokenOutputStatus::Confirmed {
+                block_id,
+                blockindex,
+            } => (
+                Some(i64::from(block_id.height)),
+                Some(block_id.hash.to_string()),
+                Some(i64::try_from(blockindex).map_err(|error| {
+                    WalletRepositoryError::Storage(format!(
+                        "blockindex {blockindex} overflows SQLite INTEGER: {error}"
+                    ))
+                })?),
+                None,
+            ),
+            TokenOutputStatus::Evicted { evicted_at } => (
+                None,
+                None,
+                None,
+                Some(i64::try_from(evicted_at).map_err(|error| {
+                    WalletRepositoryError::Storage(format!(
+                        "evicted_at {evicted_at} overflows SQLite INTEGER: {error}"
+                    ))
+                })?),
+            ),
+        };
+        let value_sat = i64::try_from(output.txout.value.to_sat()).map_err(|error| {
+            WalletRepositoryError::Storage(format!(
+                "output value {} overflows SQLite INTEGER: {error}",
+                output.txout.value
+            ))
+        })?;
+
+        tx.execute(
+            "INSERT INTO dns_nostr_token_outputs (
+                txid,
+                vout,
+                value_sat,
+                script_pubkey,
+                derivation_index,
+                block_height,
+                block_hash,
+                blockindex,
+                evicted_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(txid, vout) DO UPDATE SET
+                block_height = excluded.block_height,
+                block_hash = excluded.block_hash,
+                blockindex = excluded.blockindex,
+                evicted_at = excluded.evicted_at",
+            params![
+                output.outpoint.txid.to_string(),
+                i64::from(output.outpoint.vout),
+                value_sat,
+                output.txout.script_pubkey.as_bytes(),
+                i64::from(output.derivation_index),
+                block_height,
+                block_hash,
+                blockindex,
+                evicted_at,
+            ],
+        )
+        .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
+        Ok(())
+    }
+
+    fn select_token_outputs(
+        tx: &Transaction<'_>,
+    ) -> Result<Vec<DnsNostrTokenOutput>, WalletRepositoryError> {
+        let mut statement = tx
+            .prepare(
+                "SELECT
+                    txid,
+                    vout,
+                    value_sat,
+                    script_pubkey,
+                    derivation_index,
+                    block_height,
+                    block_hash,
+                    blockindex,
+                    evicted_at
+                 FROM dns_nostr_token_outputs
+                 ORDER BY rowid ASC",
+            )
+            .map_err(Self::map_read_error)?;
+
+        let mut rows = statement.query([]).map_err(Self::map_read_error)?;
+        let mut outputs = Vec::new();
+        while let Some(row) = rows.next().map_err(Self::map_read_error)? {
+            outputs.push(Self::decode_token_output_row(row)?);
+        }
+        Ok(outputs)
+    }
+
+    fn decode_token_output_row(
+        row: &bdk_wallet::rusqlite::Row<'_>,
+    ) -> Result<DnsNostrTokenOutput, WalletRepositoryError> {
+        let txid_str: String = row.get(0).map_err(Self::map_read_error)?;
+        let raw_vout: i64 = row.get(1).map_err(Self::map_read_error)?;
+        let raw_value_sat: i64 = row.get(2).map_err(Self::map_read_error)?;
+        let script_bytes: Vec<u8> = row.get(3).map_err(Self::map_read_error)?;
+        let raw_derivation_index: i64 = row.get(4).map_err(Self::map_read_error)?;
+        let raw_block_height: Option<i64> = row.get(5).map_err(Self::map_read_error)?;
+        let raw_block_hash: Option<String> = row.get(6).map_err(Self::map_read_error)?;
+        let raw_blockindex: Option<i64> = row.get(7).map_err(Self::map_read_error)?;
+        let raw_evicted_at: Option<i64> = row.get(8).map_err(Self::map_read_error)?;
+
+        let txid = Txid::from_str(&txid_str).map_err(|error| {
+            WalletRepositoryError::CorruptedState(format!("invalid token txid `{txid_str}`: {error}"))
+        })?;
+        let vout = u32::try_from(raw_vout).map_err(|_| {
+            WalletRepositoryError::CorruptedState(format!("invalid token vout `{raw_vout}`"))
+        })?;
+        let value_sat = u64::try_from(raw_value_sat).map_err(|_| {
+            WalletRepositoryError::CorruptedState(format!(
+                "invalid token value_sat `{raw_value_sat}`"
+            ))
+        })?;
+        let derivation_index = u32::try_from(raw_derivation_index)
+            .ok()
+            .filter(|&idx| idx < Self::HARDENED_INDEX_BOUND)
+            .ok_or_else(|| {
+                WalletRepositoryError::CorruptedState(format!(
+                    "invalid token derivation_index `{raw_derivation_index}`"
+                ))
+            })?;
+
+        let status = match (
+            raw_block_height,
+            raw_block_hash,
+            raw_blockindex,
+            raw_evicted_at,
+        ) {
+            (None, None, None, None) => TokenOutputStatus::Pending,
+            (Some(height), Some(hash_str), Some(blockindex), None) => {
+                let height = u32::try_from(height).map_err(|_| {
+                    WalletRepositoryError::CorruptedState(format!(
+                        "invalid token block_height `{height}`"
+                    ))
+                })?;
+                let hash = BlockHash::from_str(&hash_str).map_err(|error| {
+                    WalletRepositoryError::CorruptedState(format!(
+                        "invalid token block_hash `{hash_str}`: {error}"
+                    ))
+                })?;
+                let blockindex = usize::try_from(blockindex).map_err(|_| {
+                    WalletRepositoryError::CorruptedState(format!(
+                        "invalid token blockindex `{blockindex}`"
+                    ))
+                })?;
+                TokenOutputStatus::Confirmed {
+                    block_id: BlockId { height, hash },
+                    blockindex,
+                }
+            }
+            (None, None, None, Some(evicted_at)) => {
+                let evicted_at = u64::try_from(evicted_at).map_err(|_| {
+                    WalletRepositoryError::CorruptedState(format!(
+                        "invalid token evicted_at `{evicted_at}`"
+                    ))
+                })?;
+                TokenOutputStatus::Evicted { evicted_at }
+            }
+            _ => {
+                return Err(WalletRepositoryError::CorruptedState(format!(
+                    "inconsistent confirmation/eviction columns for token output `{txid}:{vout}`"
+                )));
+            }
+        };
+
+        Ok(DnsNostrTokenOutput {
+            outpoint: OutPoint { txid, vout },
+            txout: TxOut {
+                value: Amount::from_sat(value_sat),
+                script_pubkey: ScriptBuf::from_bytes(script_bytes),
+            },
+            derivation_index,
+            status,
+        })
     }
 
     fn create_db_file(db_path: &Path) -> Result<Connection, WalletRepositoryError> {
@@ -140,16 +353,19 @@ impl SqliteNameTokenWalletRepository {
 
         Self::init_tables(&tx)?;
 
-        let existing_mnemonic = Self::select_mnemonic(&tx)?;
+        let existing_wallet = Self::select_wallet_row(&tx)?;
         let existing_changeset = ChangeSet::from_sqlite(&tx)
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        if existing_mnemonic.is_some() || !existing_changeset.is_empty() {
+        if existing_wallet.is_some() || !existing_changeset.is_empty() {
             return Err(WalletRepositoryError::WalletAlreadyExists);
         }
 
         tx.execute(
-            "INSERT INTO dns_nostr_wallet (id, mnemonic) VALUES (0, ?1)",
-            params![mnemonic.to_string()],
+            "INSERT INTO dns_nostr_wallet (id, mnemonic, next_token_derivation_index) VALUES (0, ?1, ?2)",
+            params![
+                mnemonic.to_string(),
+                i64::from(wallet.next_token_derivation_index()),
+            ],
         )
         .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
 
@@ -159,9 +375,13 @@ impl SqliteNameTokenWalletRepository {
                 .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
         }
 
+        for output in &wallet.staged_token_changes().upserted_outputs {
+            Self::upsert_token_output(&tx, output)?;
+        }
+
         tx.commit()
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        wallet.take_staged();
+        wallet.clear_staged_changes();
         Ok(())
     }
 
@@ -169,10 +389,7 @@ impl SqliteNameTokenWalletRepository {
         conn: &mut Connection,
         wallet: &mut DnsNostrWallet,
     ) -> Result<(), WalletRepositoryError> {
-        let Some(changeset) = wallet.staged() else {
-            return Ok(());
-        };
-        if changeset.is_empty() {
+        if !wallet.has_staged_changes() {
             return Ok(());
         }
 
@@ -180,18 +397,33 @@ impl SqliteNameTokenWalletRepository {
             .transaction()
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
 
-        if Self::select_mnemonic(&tx)?.is_none() {
+        if Self::select_wallet_row(&tx)?.is_none() {
             return Err(WalletRepositoryError::CorruptedState(
                 "cannot save changeset: wallet mnemonic row is missing".into(),
             ));
         }
 
-        changeset
-            .persist_to_sqlite(&tx)
+        if let Some(changeset) = wallet.staged().filter(|cs| !cs.is_empty()) {
+            changeset
+                .persist_to_sqlite(&tx)
+                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
+        }
+
+        let token_changes = wallet.staged_token_changes();
+        if let Some(next_index) = token_changes.next_derivation_index {
+            tx.execute(
+                "UPDATE dns_nostr_wallet SET next_token_derivation_index = ?1 WHERE id = 0",
+                params![i64::from(next_index)],
+            )
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
+        }
+        for output in &token_changes.upserted_outputs {
+            Self::upsert_token_output(&tx, output)?;
+        }
+
         tx.commit()
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        wallet.take_staged();
+        wallet.clear_staged_changes();
         Ok(())
     }
 
@@ -201,10 +433,10 @@ impl SqliteNameTokenWalletRepository {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
 
-        let mnemonic_row = Self::select_mnemonic(&tx)?;
+        let wallet_row = Self::select_wallet_row(&tx)?;
         let changeset = ChangeSet::from_sqlite(&tx).map_err(Self::map_read_error)?;
 
-        match (mnemonic_row, changeset.is_empty()) {
+        match (wallet_row, changeset.is_empty()) {
             (None, true) => Ok(None),
             (Some(_), true) => Err(WalletRepositoryError::CorruptedState(
                 "mnemonic row exists without BDK changeset".into(),
@@ -212,7 +444,18 @@ impl SqliteNameTokenWalletRepository {
             (None, false) => Err(WalletRepositoryError::CorruptedState(
                 "BDK changeset exists without mnemonic row".into(),
             )),
-            (Some(mnemonic_str), false) => {
+            (Some((mnemonic_str, raw_next_index)), false) => {
+                let next_token_derivation_index = u32::try_from(raw_next_index)
+                    .ok()
+                    .filter(|&idx| idx <= Self::HARDENED_INDEX_BOUND)
+                    .ok_or_else(|| {
+                        WalletRepositoryError::CorruptedState(format!(
+                            "invalid next_token_derivation_index `{raw_next_index}`"
+                        ))
+                    })?;
+
+                let token_outputs = Self::select_token_outputs(&tx)?;
+
                 let mnemonic = Mnemonic::parse(&mnemonic_str).map_err(|error| {
                     WalletRepositoryError::CorruptedState(format!(
                         "invalid stored mnemonic: {error}"
@@ -256,7 +499,12 @@ impl SqliteNameTokenWalletRepository {
                         )
                     })?;
 
-                Ok(Some(DnsNostrWallet::from_loaded(bdk_wallet, master_key)))
+                Ok(Some(DnsNostrWallet::from_loaded(
+                    bdk_wallet,
+                    master_key,
+                    token_outputs,
+                    next_token_derivation_index,
+                )))
             }
         }
     }
@@ -283,10 +531,7 @@ impl NameTokenWalletRepository for SqliteNameTokenWalletRepository {
     }
 
     fn save(&self, wallet: &mut DnsNostrWallet) -> Result<(), WalletRepositoryError> {
-        let Some(changeset) = wallet.staged() else {
-            return Ok(());
-        };
-        if changeset.is_empty() {
+        if !wallet.has_staged_changes() {
             return Ok(());
         }
 
@@ -332,7 +577,14 @@ impl NameTokenWalletRepository for SqliteNameTokenWalletRepository {
 #[cfg(test)]
 mod test_sqlite_name_token_wallet_repository {
     use super::*;
-    use bitcoin::Network;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::hashes::Hash;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Block, CompactTarget, FeeRate, Network, Sequence, Transaction, TxIn, TxMerkleNode, Witness,
+    };
+    use dns_nostr_token::label::Label;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -376,6 +628,20 @@ mod test_sqlite_name_token_wallet_repository {
         Mnemonic::parse(MNEMONIC).unwrap()
     }
 
+    fn make_block(prev_blockhash: BlockHash, nonce: u32, txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: Header {
+                version: BlockVersion::TWO,
+                prev_blockhash,
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 1_700_000_000 + nonce,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce,
+            },
+            txdata,
+        }
+    }
+
     #[test]
     fn load_returns_none_when_empty() {
         let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
@@ -387,16 +653,15 @@ mod test_sqlite_name_token_wallet_repository {
         let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
         let mnemonic = sample_mnemonic();
         let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Bitcoin).unwrap();
-        assert!(wallet.staged().is_some());
+        assert!(wallet.has_staged_changes());
 
         repo.create(&mnemonic, &mut wallet).unwrap();
-        assert!(wallet.staged().is_none());
+        assert!(!wallet.has_staged_changes());
 
         let mut duplicate = DnsNostrWallet::new(&mnemonic, Network::Bitcoin).unwrap();
         let err = repo.create(&mnemonic, &mut duplicate).unwrap_err();
         assert_eq!(err, WalletRepositoryError::WalletAlreadyExists);
-        // Failed transaction must not clear the duplicate wallet's staged changeset
-        assert!(duplicate.staged().is_some());
+        assert!(duplicate.has_staged_changes());
     }
 
     #[test]
@@ -409,9 +674,9 @@ mod test_sqlite_name_token_wallet_repository {
         let addr0 = wallet.reveal_next_bitcoin_address();
         assert_eq!(addr0.index, 0);
         assert_eq!(addr0.address.to_string(), MAINNET_EXTERNAL_0);
-        assert!(wallet.staged().is_some());
+        assert!(wallet.has_staged_changes());
         repo.save(&mut wallet).unwrap();
-        assert!(wallet.staged().is_none());
+        assert!(!wallet.has_staged_changes());
 
         let addr1 = wallet.reveal_next_bitcoin_address();
         assert_eq!(addr1.index, 1);
@@ -432,7 +697,7 @@ mod test_sqlite_name_token_wallet_repository {
 
         let err = repo.save(&mut wallet).unwrap_err();
         assert!(matches!(err, WalletRepositoryError::CorruptedState(_)));
-        assert!(wallet.staged().is_some());
+        assert!(wallet.has_staged_changes());
         assert!(repo.load().unwrap().is_none());
     }
 
@@ -552,15 +817,6 @@ mod test_sqlite_name_token_wallet_repository {
 
     #[test]
     fn reloaded_wallet_restores_signers_and_signs_transaction() {
-        use bitcoin::absolute::LockTime;
-        use bitcoin::block::{Header, Version as BlockVersion};
-        use bitcoin::hashes::Hash;
-        use bitcoin::transaction::Version as TxVersion;
-        use bitcoin::{
-            Amount, Block, CompactTarget, FeeRate, OutPoint, ScriptBuf, Sequence, Transaction,
-            TxIn, TxMerkleNode, TxOut, Txid, Witness,
-        };
-
         let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
         let mnemonic = sample_mnemonic();
         let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
@@ -585,17 +841,7 @@ mod test_sqlite_name_token_wallet_repository {
                 script_pubkey: addr.script_pubkey(),
             }],
         };
-        let block1 = Block {
-            header: Header {
-                version: BlockVersion::TWO,
-                prev_blockhash: genesis.hash,
-                merkle_root: TxMerkleNode::all_zeros(),
-                time: 1_700_000_001,
-                bits: CompactTarget::from_consensus(0x207f_ffff),
-                nonce: 1,
-            },
-            txdata: vec![fund_tx],
-        };
+        let block1 = make_block(genesis.hash, 1, vec![fund_tx]);
         wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
         repo.save(&mut wallet).unwrap();
 
@@ -618,8 +864,7 @@ mod test_sqlite_name_token_wallet_repository {
         let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Bitcoin).unwrap();
         repo.create(&mnemonic, &mut wallet).unwrap();
 
-        let other_mnemonic =
-            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
+        let other_mnemonic = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong";
         if let Storage::Connection(ref mutex) = repo.storage {
             let conn = mutex.lock().unwrap();
             conn.execute(
@@ -633,5 +878,154 @@ mod test_sqlite_name_token_wallet_repository {
 
         let err = repo.load().unwrap_err();
         assert!(matches!(err, WalletRepositoryError::CorruptedState(_)));
+    }
+
+    #[test]
+    fn persists_token_lifecycle_across_pending_confirmed_reorg_and_evicted_reloads() {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = sample_mnemonic();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        let addr = wallet.reveal_next_bitcoin_address().address;
+        let genesis = wallet.latest_checkpoint().block_id();
+        let fund_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0x22; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_btc(1.0).unwrap(),
+                script_pubkey: addr.script_pubkey(),
+            }],
+        };
+        let block1 = make_block(genesis.hash, 1, vec![fund_tx]);
+        wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
+        repo.save(&mut wallet).unwrap();
+        let tip1 = wallet.latest_checkpoint().block_id();
+
+        // Mint -> Pending persisted
+        let prepared = wallet
+            .build_and_sign_mint_transaction(
+                Label::new("alice").unwrap(),
+                FeeRate::from_sat_per_kwu(250),
+            )
+            .unwrap();
+        let mint_tx = prepared.transaction.clone();
+        let mint_txid = mint_tx.compute_txid();
+        wallet.record_broadcasted_mint(prepared, 1_700_000_100);
+        repo.save(&mut wallet).unwrap();
+        assert!(!wallet.has_staged_changes());
+
+        let mut loaded = repo.load().unwrap().unwrap();
+        assert_eq!(loaded.next_token_derivation_index(), 1);
+        assert_eq!(loaded.token_outputs().len(), 1);
+        assert_eq!(loaded.token_outputs()[0].status, TokenOutputStatus::Pending);
+
+        // Confirm -> Confirmed persisted
+        let block2 = make_block(tip1.hash, 2, vec![mint_tx]);
+        loaded.apply_block_connected_to(&block2, 2, tip1).unwrap();
+        repo.save(&mut loaded).unwrap();
+
+        let mut loaded = repo.load().unwrap().unwrap();
+        assert_eq!(
+            loaded.token_outputs()[0].status,
+            TokenOutputStatus::Confirmed {
+                block_id: BlockId {
+                    height: 2,
+                    hash: block2.block_hash(),
+                },
+                blockindex: 0,
+            }
+        );
+
+        // Reorg -> Pending persisted
+        let alt_block2 = make_block(tip1.hash, 99, vec![]);
+        loaded.apply_block_connected_to(&alt_block2, 2, tip1).unwrap();
+        repo.save(&mut loaded).unwrap();
+        let mut loaded = repo.load().unwrap().unwrap();
+        assert_eq!(loaded.token_outputs()[0].status, TokenOutputStatus::Pending);
+
+        // Evict (token-only staged change when BDK already evicted or unchanged) -> Evicted persisted
+        loaded.apply_evicted_txs(vec![(mint_txid, 1_700_000_500)]);
+        // Drain BDK staged changes manually to verify save() still runs for token-only staged changes!
+        loaded.take_staged();
+        assert!(loaded.staged().is_none());
+        assert!(loaded.has_staged_changes());
+        repo.save(&mut loaded).unwrap();
+        assert!(!loaded.has_staged_changes());
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(
+            reloaded.token_outputs()[0].status,
+            TokenOutputStatus::Evicted {
+                evicted_at: 1_700_000_500
+            }
+        );
+    }
+
+    #[test]
+    fn loads_boundary_next_token_derivation_index_at_2_pow_31() {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = sample_mnemonic();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        if let Storage::Connection(ref mutex) = repo.storage {
+            let conn = mutex.lock().unwrap();
+            conn.execute(
+                "UPDATE dns_nostr_wallet SET next_token_derivation_index = 2147483648 WHERE id = 0",
+                [],
+            )
+            .unwrap();
+        } else {
+            panic!("expected in-memory connection storage");
+        }
+
+        let loaded = repo.load().unwrap().expect("wallet should load at 2^31");
+        assert_eq!(loaded.next_token_derivation_index(), 0x8000_0000);
+    }
+
+    #[test]
+    fn load_detects_corrupted_state_on_missing_token_table_or_malformed_token_row() {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = sample_mnemonic();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        if let Storage::Connection(ref mutex) = repo.storage {
+            let conn = mutex.lock().unwrap();
+            conn.execute(
+                "INSERT INTO dns_nostr_token_outputs (
+                    txid, vout, value_sat, script_pubkey, derivation_index
+                ) VALUES ('not-a-txid', 0, 720, X'00', 0)",
+                [],
+            )
+            .unwrap();
+        } else {
+            panic!("expected in-memory connection storage");
+        }
+        assert!(matches!(
+            repo.load().unwrap_err(),
+            WalletRepositoryError::CorruptedState(_)
+        ));
+
+        // Dropping dns_nostr_token_outputs also maps to CorruptedState.
+        if let Storage::Connection(ref mutex) = repo.storage {
+            let conn = mutex.lock().unwrap();
+            conn.execute("DROP TABLE dns_nostr_token_outputs", [])
+                .unwrap();
+        }
+        assert!(matches!(
+            repo.load().unwrap_err(),
+            WalletRepositoryError::CorruptedState(_)
+        ));
     }
 }

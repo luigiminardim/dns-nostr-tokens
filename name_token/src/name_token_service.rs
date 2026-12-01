@@ -148,7 +148,9 @@ impl NameTokenService {
 
     /// Returns the Valid Name-Token of `label` according to the First Confirmed Rule.
     pub async fn get_name_token(&self, label_bytes: &[u8]) -> Option<NameToken> {
-        let label = Label::from(label_bytes);
+        let Ok(label) = Label::try_from(label_bytes) else {
+            return None;
+        };
         let name_tokens_with_label = self.repository.get_name_tokens_by_label(&label).await;
         NameToken::select_root_token(&label, &name_tokens_with_label).cloned()
     }
@@ -230,19 +232,18 @@ impl NameTokenService {
 #[cfg(test)]
 mod test_name_token_service {
     use super::*;
+    use crate::{
+        inscription::{Inscription, InscriptionSection},
+        position::Position,
+        script_push::ScriptPush,
+    };
     use bitcoin::{
         absolute::LockTime,
         block,
         hashes::Hash,
-        opcodes::{
-            all::{OP_ENDIF, OP_IF, OP_NOP},
-            OP_FALSE,
-        },
-        script::{Builder, PushBytesBuf},
-        transaction, Amount, BlockHash, CompactTarget, OutPoint, ScriptBuf, Sequence, Transaction,
-        TxIn, TxMerkleNode, TxOut, Txid, Witness,
+        transaction, Amount, BlockHash, CompactTarget, OutPoint, PubkeyHash, ScriptBuf, Sequence,
+        Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
     };
-    use crate::position::Position;
 
 
 
@@ -291,17 +292,15 @@ mod test_name_token_service {
     }
 
     fn inscription_script(label: &[u8]) -> ScriptBuf {
-        let label = PushBytesBuf::try_from(label.to_vec()).unwrap();
-        Builder::default()
-            .push_opcode(OP_FALSE)
-            .push_opcode(OP_IF)
-            .push_slice(b"name")
-            .push_slice(&label)
-            .push_opcode(OP_NOP)
-            .push_slice(b"protocol")
-            .push_slice(b"argument")
-            .push_opcode(OP_ENDIF)
-            .into_script()
+        let inscription = Inscription {
+            label: Label::try_from(label).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from(b"protocol".as_slice()).unwrap(),
+                vec![ScriptPush::try_from(b"argument".as_slice()).unwrap()],
+            )],
+        };
+        let locking_script = ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros());
+        inscription.to_script_pubkey(&locking_script).unwrap()
     }
 
     fn inscribed_output(label: &[u8]) -> TxOut {
@@ -773,5 +772,12 @@ mod test_name_token_service {
         assert_eq!(service.get_name_token(&label()).await, None);
         assert_eq!(service.tip().unwrap().height(), 3);
         assert_eq!(service.genesis_hash(), Some(genesis_hash));
+    }
+
+    #[tokio::test]
+    async fn should_return_none_when_looking_up_label_exceeding_520_bytes() {
+        let service = new_service().await;
+        let oversized = vec![b'a'; 521];
+        assert_eq!(service.get_name_token(&oversized).await, None);
     }
 }
