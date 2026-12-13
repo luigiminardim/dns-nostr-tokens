@@ -3,11 +3,12 @@
 > This project is a work-in-progress. The codebase currently contains the
 > `name_token` and `dns_nostr_token` (domain libraries), `dns_nostr_server`,
 > `dns_nostr_wallet`, and `end_to_end` crates. The wallet supports BIP39 seed
-> creation/import, BIP 84 Bitcoin Core RPC sync, receive addresses, balance
-> checks, sending Bitcoin, and DNS-Nostr Token minting (`wallet token-mint
-> <label>`); token update/transfer/revoke/listing commands and historical Token
-> UTXO scanning on `wallet import` are not built yet. All guidance below applies
-> to **what is built today**.
+> creation/import (including historical Token UTXO discovery on `wallet import`),
+> BIP 84 Bitcoin Core RPC sync, receive addresses, balance checks, sending
+> Bitcoin, DNS-Nostr Token minting (`wallet token-mint <label>`), and publishing
+> DNS zone files to Nostr (`wallet dns-publish <label> --zone-file <path>`);
+> token update/transfer/revoke/listing commands are not built yet. All guidance
+> below applies to **what is built today**.
 
 > **Agent orchestration rules** (workflow, core principles, behavioral guardrails)
 > are defined in [`.agents/rules/agent-orchestration.md`](.agents/rules/agent-orchestration.md)
@@ -56,10 +57,11 @@ end_to_end       ──▶ dns_nostr_server, dns_nostr_token, name_token
 ```
 
 Dependencies point inward; `main.rs` in each binary crate is the composition
-root. The wallet supports Standard UTXO (BIP 84) sync, balance, send, and
-DNS-Nostr Token minting (`wallet token-mint <label>`) against Bitcoin Core RPC;
-do not add token update/transfer/revoke/listing commands or historical Token
-UTXO scanning unless explicitly asked.
+root. The wallet supports Standard UTXO (BIP 84) sync, historical Token UTXO
+discovery and spend/reorg tracking, balance, send, DNS-Nostr Token minting
+(`wallet token-mint <label>`), and DNS zone publishing to Nostr
+(`wallet dns-publish <label> --zone-file <path>`); do not add token
+update/transfer/revoke/listing commands unless explicitly asked.
 
 ### Subdirectories & Contracts
 
@@ -69,7 +71,7 @@ UTXO scanning unless explicitly asked.
 | `dns_nostr_token/` | [README](dns_nostr_token/README.md), [src](dns_nostr_token/src/README.md) | `Label`, `DnsNostrToken`, `DnsNostrService` |
 | `dns_nostr_server/` | [README](dns_nostr_server/README.md), [src](dns_nostr_server/src/README.md) | DNS authority, SQLite repository, Bitcoin watcher, Nostr lookups, env config |
 | `dns_nostr_wallet/` | [README](dns_nostr_wallet/README.md), [src](dns_nostr_wallet/src/README.md), [adapters](dns_nostr_wallet/src/adapters/README.md), [application](dns_nostr_wallet/src/application/README.md), [domain](dns_nostr_wallet/src/domain/README.md) | Wallet CLI |
-| `end_to_end/` | [README](end_to_end/README.md), [src](end_to_end/src/README.md), [utils](end_to_end/src/utils/README.md), [dns_nostr_server_e2e](end_to_end/src/dns_nostr_server_e2e/README.md), [dns_nostr_wallet_e2e](end_to_end/src/dns_nostr_wallet_e2e/README.md) | Self-contained black-box E2E binary crate (`src/main.rs`) and project/feature/scenario suites |
+| `end_to_end/` | [README](end_to_end/README.md), [src](end_to_end/src/README.md), [utils](end_to_end/src/utils/README.md), [dns_nostr_server_e2e](end_to_end/src/dns_nostr_server_e2e/README.md), [dns_nostr_wallet_e2e](end_to_end/src/dns_nostr_wallet_e2e/README.md), [wallet_server_e2e](end_to_end/src/wallet_server_e2e/README.md) | Self-contained black-box E2E binary crate (`src/main.rs`) and project/feature/scenario suites |
 
 Other: `docs/` (domain model & designs), `report.md` (technical report),
 `data/zone-files/` (example zone), `.data/` (gitignored local runtime data),
@@ -133,7 +135,7 @@ just containers-up                              # start bitcoin-core (regtest) +
 just containers-down                            # stop containers (preserves Docker volumes)
 just containers-reset                           # stop containers, wipe Docker volumes, delete server SQLite DB, and clear .data/
 just serve                                      # run dns_nostr_server (UDP :1053 by default)
-just wallet create | import [WORDS...] | address | balance | send <address> <btc> | token-mint <label> # run dns_nostr_wallet CLI
+just wallet create | import [WORDS...] | address | balance | send <address> <btc> | token-mint <label> | dns-publish <label> --zone-file <path> # run dns_nostr_wallet CLI
 just bitcoin-cli <args...>                      # pass-through to regtest bitcoin-cli inside bitcoin-core container
 just miner-address                              # print a regtest address from the local miner wallet
 just miner-balance                              # print the spendable BTC balance of the local miner wallet
@@ -160,6 +162,7 @@ just dns-query <label> [type]                   # query local dns_nostr_server v
 - `DNS_NOSTR_BITCOIN_RPC_URL` (default `http://127.0.0.1:18443`)
 - `DNS_NOSTR_BITCOIN_RPC_USER` (default `rpcuser`)
 - `DNS_NOSTR_BITCOIN_RPC_PASSWORD` (default `rpcpassword`; redacted in `Debug`)
+- `DNS_NOSTR_NOSTR_RELAY_URL` (default `ws://localhost:8080`)
 
 ---
 

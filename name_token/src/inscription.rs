@@ -64,10 +64,14 @@ pub struct Inscription {
 }
 
 impl Inscription {
+    pub fn from_txout_with_locking_script(txout: &TxOut) -> Option<(Inscription, &Script)> {
+        let mut instructions = txout.script_pubkey.instructions();
+        let (label, sections) = Self::parse_inscription(&mut instructions)?;
+        Some((Inscription { label, sections }, instructions.as_script()))
+    }
+
     pub fn from_txout(txout: &TxOut) -> Option<Inscription> {
-        let script_buffer = &txout.script_pubkey;
-        let (label, sections) = Self::parse_inscription(&mut script_buffer.instructions())?;
-        Some(Inscription { label, sections })
+        Self::from_txout_with_locking_script(txout).map(|(inscription, _)| inscription)
     }
 
     pub fn to_script_pubkey(
@@ -428,5 +432,81 @@ mod test_inscription {
                 max: 201,
             })
         );
+    }
+
+    #[test]
+    fn from_txout_with_locking_script_returns_exact_post_endif_slice() {
+        let p2pkh = p2pkh_locking_script();
+        let inscription = Inscription {
+            label: Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![],
+        };
+        let txout = TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: inscription.to_script_pubkey(&p2pkh).unwrap(),
+        };
+
+        let (parsed, locking_script) = Inscription::from_txout_with_locking_script(&txout)
+            .expect("valid inscription should parse");
+        assert_eq!(parsed, inscription);
+        assert_eq!(locking_script.as_bytes(), p2pkh.as_bytes());
+    }
+
+    #[test]
+    fn from_txout_with_locking_script_preserves_intervening_op_return() {
+        use bitcoin::opcodes::all::OP_RETURN;
+
+        let p2pkh = p2pkh_locking_script();
+        let inscription = Inscription {
+            label: Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![],
+        };
+        let mut forged_locking = vec![OP_RETURN.to_u8()];
+        forged_locking.extend_from_slice(p2pkh.as_bytes());
+        let txout = TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: inscription
+                .to_script_pubkey(&ScriptBuf::from_bytes(forged_locking.clone()))
+                .unwrap(),
+        };
+
+        let (parsed, locking_script) = Inscription::from_txout_with_locking_script(&txout)
+            .expect("inscription before OP_RETURN should still parse");
+        assert_eq!(parsed, inscription);
+        assert_eq!(locking_script.as_bytes(), forged_locking.as_slice());
+        assert_eq!(locking_script.len(), 26);
+        assert_eq!(locking_script.as_bytes()[0], OP_RETURN.to_u8());
+    }
+
+    #[test]
+    fn from_txout_with_locking_script_handles_multi_section_and_non_minimal_push() {
+        let p2pkh = p2pkh_locking_script();
+        let mut raw = vec![
+            OP_FALSE.to_u8(),
+            OP_IF.to_u8(),
+            0x4c, // OP_PUSHDATA1 (non-minimal for 4-byte push)
+            4,
+        ];
+        raw.extend_from_slice(b"name");
+        raw.extend_from_slice(&[0x4c, 5]); // OP_PUSHDATA1 for "alice"
+        raw.extend_from_slice(b"alice");
+        raw.push(OP_NOP.to_u8());
+        raw.push(6);
+        raw.extend_from_slice(b"custom");
+        raw.push(3);
+        raw.extend_from_slice(b"arg");
+        raw.push(OP_ENDIF.to_u8());
+        raw.extend_from_slice(p2pkh.as_bytes());
+
+        let txout = TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: ScriptBuf::from_bytes(raw),
+        };
+        let (parsed, locking_script) = Inscription::from_txout_with_locking_script(&txout)
+            .expect("multi-section non-minimal inscription should parse");
+        assert_eq!(parsed.label.as_bytes(), b"alice");
+        assert_eq!(parsed.sections.len(), 1);
+        assert_eq!(parsed.sections[0].protocol.as_bytes(), b"custom");
+        assert_eq!(locking_script.as_bytes(), p2pkh.as_bytes());
     }
 }

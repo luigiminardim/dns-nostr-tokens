@@ -5,11 +5,15 @@ use crate::application::get_receive_address_usecase::{
 };
 use crate::application::import_wallet_usecase::{ImportWalletUsecase, ImportWalletUsecaseError};
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
+use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
+use crate::domain::zone_file::MAX_ZONE_FILE_BYTES;
 use bitcoin::Denomination;
 use clap::{Parser, Subcommand};
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read};
+use std::path::PathBuf;
 
 /// `dns_nostr_wallet` command line.
 #[derive(Debug, Parser)]
@@ -50,6 +54,16 @@ pub enum WalletCommand {
         /// DNS label to mint (RFC-1034 lowercase ASCII)
         label: String,
     },
+    /// Publish an RFC 1035 DNS zone file to Nostr for a confirmed DNS-Nostr Token.
+    /// Requires at least 1 Bitcoin confirmation. Nostr kind 1 events have 1-second
+    /// `created_at` resolution, so two publishes within the same second may not replace each other.
+    DnsPublish {
+        /// DNS label to publish records for (RFC-1034 lowercase ASCII)
+        label: String,
+        /// Path to the RFC 1035 primary zone file to publish
+        #[arg(long = "zone-file")]
+        zone_file: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -60,7 +74,11 @@ pub enum CliControllerError {
     GetBalance(GetBalanceUsecaseError),
     SendBitcoin(SendBitcoinUsecaseError),
     MintToken(MintTokenUsecaseError),
+    PublishDns(PublishDnsUsecaseError),
     ReadingStdin(io::ErrorKind),
+    ReadingZoneFile { path: PathBuf, kind: io::ErrorKind },
+    ZoneFileTooLarge { path: PathBuf, max: usize },
+    InvalidZoneFileUtf8 { path: PathBuf },
 }
 
 /// Translates parsed commands into use-case calls and use-case results into output text.
@@ -71,6 +89,7 @@ pub struct CliController {
     get_balance: GetBalanceUsecase,
     send_bitcoin: SendBitcoinUsecase,
     mint_token: MintTokenUsecase,
+    publish_dns: PublishDnsUsecase,
 }
 
 impl CliController {
@@ -81,6 +100,7 @@ impl CliController {
         get_balance: GetBalanceUsecase,
         send_bitcoin: SendBitcoinUsecase,
         mint_token: MintTokenUsecase,
+        publish_dns: PublishDnsUsecase,
     ) -> Self {
         Self {
             create_wallet,
@@ -89,6 +109,7 @@ impl CliController {
             get_balance,
             send_bitcoin,
             mint_token,
+            publish_dns,
         }
     }
 
@@ -117,6 +138,9 @@ impl CliController {
                 amount_btc,
             } => self.send(&address, &amount_btc),
             WalletCommand::TokenMint { label } => self.mint_token(&label),
+            WalletCommand::DnsPublish { label, zone_file } => {
+                self.dns_publish(&label, zone_file)
+            }
         }
     }
 
@@ -159,6 +183,30 @@ impl CliController {
     fn mint_token(&self, label: &str) -> Result<String, CliControllerError> {
         let txid = self.mint_token.execute(label)?;
         Ok(txid.to_string())
+    }
+
+    fn dns_publish(&self, label: &str, path: PathBuf) -> Result<String, CliControllerError> {
+        let file = File::open(&path).map_err(|error| CliControllerError::ReadingZoneFile {
+            path: path.clone(),
+            kind: error.kind(),
+        })?;
+        let mut bytes = Vec::new();
+        file.take((MAX_ZONE_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| CliControllerError::ReadingZoneFile {
+                path: path.clone(),
+                kind: error.kind(),
+            })?;
+        if bytes.len() > MAX_ZONE_FILE_BYTES {
+            return Err(CliControllerError::ZoneFileTooLarge {
+                path,
+                max: MAX_ZONE_FILE_BYTES,
+            });
+        }
+        let raw_zone = String::from_utf8(bytes)
+            .map_err(|_| CliControllerError::InvalidZoneFileUtf8 { path })?;
+        let event_id = self.publish_dns.execute(label, &raw_zone)?;
+        Ok(event_id.to_hex())
     }
 
     fn read_all(stdin: &mut dyn Read) -> Result<String, CliControllerError> {
@@ -206,6 +254,12 @@ impl From<MintTokenUsecaseError> for CliControllerError {
     }
 }
 
+impl From<PublishDnsUsecaseError> for CliControllerError {
+    fn from(error: PublishDnsUsecaseError) -> Self {
+        Self::PublishDns(error)
+    }
+}
+
 impl fmt::Display for CliControllerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -215,7 +269,23 @@ impl fmt::Display for CliControllerError {
             Self::GetBalance(error) => write!(formatter, "{error}"),
             Self::SendBitcoin(error) => write!(formatter, "{error}"),
             Self::MintToken(error) => write!(formatter, "{error}"),
+            Self::PublishDns(error) => write!(formatter, "{error}"),
             Self::ReadingStdin(kind) => write!(formatter, "could not read stdin: {kind}"),
+            Self::ReadingZoneFile { path, kind } => write!(
+                formatter,
+                "could not read zone file `{}`: {kind}",
+                path.display()
+            ),
+            Self::ZoneFileTooLarge { path, max } => write!(
+                formatter,
+                "zone file `{}` exceeds maximum allowed size of {max} bytes",
+                path.display()
+            ),
+            Self::InvalidZoneFileUtf8 { path } => write!(
+                formatter,
+                "zone file `{}` is not valid UTF-8",
+                path.display()
+            ),
         }
     }
 }
@@ -228,6 +298,7 @@ mod test_cli_controller {
     use crate::adapters::sqlite_name_token_wallet_repository::SqliteNameTokenWalletRepository;
     use crate::domain::blockchain_port::{BlockchainError, BlockchainPort, FakeBlockchain};
     use crate::domain::name_token_wallet_repository::NameTokenWalletRepository;
+    use crate::domain::nostr_relay_port::{FakeNostrRelay, NostrRelayPort};
     use crate::domain::sync_service::SyncService;
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version as BlockVersion};
@@ -257,10 +328,11 @@ mod test_cli_controller {
         Command::Wallet { command }
     }
 
-    fn controller_for(
+    fn controller_with_relay(
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
+        nostr_relay: Arc<dyn NostrRelayPort>,
     ) -> CliController {
         let sync_service = Arc::new(SyncService);
         CliController::new(
@@ -294,8 +366,22 @@ mod test_cli_controller {
                 Arc::clone(&blockchain),
                 Arc::clone(&sync_service),
             ),
-            MintTokenUsecase::new(network, repository, blockchain, sync_service),
+            MintTokenUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&sync_service),
+            ),
+            PublishDnsUsecase::new(network, repository, blockchain, sync_service, nostr_relay),
         )
+    }
+
+    fn controller_for(
+        network: Network,
+        repository: Arc<dyn NameTokenWalletRepository>,
+        blockchain: Arc<dyn BlockchainPort>,
+    ) -> CliController {
+        controller_with_relay(network, repository, blockchain, Arc::new(FakeNostrRelay::new()))
     }
 
     fn controller(repository: Arc<dyn NameTokenWalletRepository>) -> CliController {
@@ -636,5 +722,184 @@ mod test_cli_controller {
         .unwrap();
         assert_eq!(txid.len(), 64);
         assert!(txid.chars().all(|c| c.is_ascii_hexdigit()), "{txid}");
+    }
+
+    #[test]
+    fn parses_wallet_dns_publish_args() {
+        assert_eq!(
+            parse(&["wallet", "dns-publish", "alice", "--zone-file", "zone.txt"]).unwrap(),
+            wallet_command(WalletCommand::DnsPublish {
+                label: "alice".into(),
+                zone_file: PathBuf::from("zone.txt"),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_zone_file_flag_and_unknown_flags() {
+        assert!(parse(&["wallet", "dns-publish", "alice"]).is_err());
+        assert!(parse(&["wallet", "dns-publish", "alice", "--zone-file", "z.txt", "--relay", "ws://x"]).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_oversized_and_non_utf8_zone_files() {
+        let ctrl = controller(in_memory_repository());
+
+        let missing = std::env::temp_dir().join("dns_nostr_nonexistent_zone_file_12345.zone");
+        let err = run(
+            &ctrl,
+            wallet_command(WalletCommand::DnsPublish {
+                label: "alice".into(),
+                zone_file: missing,
+            }),
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(err, CliControllerError::ReadingZoneFile { .. }));
+
+        let oversized = std::env::temp_dir().join(format!(
+            "dns_nostr_oversized_{}.zone",
+            std::process::id()
+        ));
+        std::fs::write(&oversized, vec![b'a'; MAX_ZONE_FILE_BYTES + 1]).unwrap();
+        let err = run(
+            &ctrl,
+            wallet_command(WalletCommand::DnsPublish {
+                label: "alice".into(),
+                zone_file: oversized.clone(),
+            }),
+            "",
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&oversized);
+        assert!(matches!(err, CliControllerError::ZoneFileTooLarge { .. }));
+
+        let bad_utf8 = std::env::temp_dir().join(format!(
+            "dns_nostr_bad_utf8_{}.zone",
+            std::process::id()
+        ));
+        std::fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xFD]).unwrap();
+        let err = run(
+            &ctrl,
+            wallet_command(WalletCommand::DnsPublish {
+                label: "alice".into(),
+                zone_file: bad_utf8.clone(),
+            }),
+            "",
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&bad_utf8);
+        assert!(matches!(err, CliControllerError::InvalidZoneFileUtf8 { .. }));
+    }
+
+    #[test]
+    fn dns_publish_prints_bare_64_char_lowercase_hex_event_id() {
+        let repository = in_memory_repository();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::new());
+        let ctrl = controller_with_relay(
+            Network::Regtest,
+            Arc::clone(&repository),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        );
+
+        run(
+            &ctrl,
+            wallet_command(WalletCommand::Import { mnemonic: vec![] }),
+            MNEMONIC,
+        )
+        .unwrap();
+
+        // Fund, mint, and confirm alice in block 2.
+        blockchain.set_sync_hook(|wallet| {
+            let addr = wallet.reveal_next_bitcoin_address().address;
+            let genesis = wallet.latest_checkpoint().block_id();
+            let fund_tx = Transaction {
+                version: TxVersion::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array([0x99; 32]),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_btc(1.0).unwrap(),
+                    script_pubkey: addr.script_pubkey(),
+                }],
+            };
+            let block1 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: genesis.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_001,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 1,
+                },
+                txdata: vec![fund_tx],
+            };
+            wallet
+                .apply_block_connected_to(&block1, 1, genesis)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        run(&ctrl, wallet_command(WalletCommand::Balance), "").unwrap();
+        blockchain.set_sync_hook(|_| Ok(()));
+        run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenMint {
+                label: "alice".into(),
+            }),
+            "",
+        )
+        .unwrap();
+        let mint_tx = blockchain.broadcasted_txs()[0].clone();
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_002,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 2,
+                },
+                txdata: vec![mint_tx.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let zone_path = std::env::temp_dir().join(format!(
+            "dns_nostr_valid_zone_{}.zone",
+            std::process::id()
+        ));
+        std::fs::write(
+            &zone_path,
+            "@ IN SOA . admin.example.com. 1 3600 600 86400 300\ntext IN TXT \"ok\"\n",
+        )
+        .unwrap();
+
+        let output = run(
+            &ctrl,
+            wallet_command(WalletCommand::DnsPublish {
+                label: "alice".into(),
+                zone_file: zone_path.clone(),
+            }),
+            "",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&zone_path);
+
+        assert_eq!(output.len(), 64);
+        assert!(output.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(relay.published_events().len(), 1);
+        assert_eq!(relay.published_events()[0].id.to_hex(), output);
     }
 }

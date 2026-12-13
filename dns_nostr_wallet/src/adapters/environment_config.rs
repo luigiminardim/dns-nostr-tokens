@@ -7,6 +7,7 @@ pub const WALLET_DIR_VARIABLE: &str = "DNS_NOSTR_WALLET_DIR";
 pub const BITCOIN_RPC_URL_VARIABLE: &str = "DNS_NOSTR_BITCOIN_RPC_URL";
 pub const BITCOIN_RPC_USER_VARIABLE: &str = "DNS_NOSTR_BITCOIN_RPC_USER";
 pub const BITCOIN_RPC_PASSWORD_VARIABLE: &str = "DNS_NOSTR_BITCOIN_RPC_PASSWORD";
+pub const NOSTR_RELAY_URL_VARIABLE: &str = "DNS_NOSTR_NOSTR_RELAY_URL";
 
 /// Wallet settings read from environment variables.
 #[derive(Clone, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub struct EnvironmentConfig {
     pub bitcoin_rpc_url: String,
     pub bitcoin_rpc_user: String,
     pub bitcoin_rpc_password: String,
+    pub nostr_relay_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,7 @@ impl EnvironmentConfig {
         const DEFAULT_BITCOIN_RPC_URL: &str = "http://127.0.0.1:18443";
         const DEFAULT_BITCOIN_RPC_USER: &str = "rpcuser";
         const DEFAULT_BITCOIN_RPC_PASSWORD: &str = "rpcpassword";
+        const DEFAULT_NOSTR_RELAY_URL: &str = "ws://localhost:8080";
 
         let network = match lookup(NETWORK_VARIABLE) {
             Some(name) => Self::parse_network(&name)?,
@@ -67,6 +70,15 @@ impl EnvironmentConfig {
             Some(value) => Self::require_non_empty_raw(BITCOIN_RPC_PASSWORD_VARIABLE, value)?,
             None => DEFAULT_BITCOIN_RPC_PASSWORD.to_string(),
         };
+        let nostr_relay_url = match lookup(NOSTR_RELAY_URL_VARIABLE) {
+            Some(value) => Self::parse_url(
+                NOSTR_RELAY_URL_VARIABLE,
+                &value,
+                &["ws://", "wss://"],
+                "ws:// or wss://",
+            )?,
+            None => DEFAULT_NOSTR_RELAY_URL.to_string(),
+        };
 
         Ok(Self {
             network,
@@ -74,6 +86,7 @@ impl EnvironmentConfig {
             bitcoin_rpc_url,
             bitcoin_rpc_user,
             bitcoin_rpc_password,
+            nostr_relay_url,
         })
     }
 
@@ -148,6 +161,7 @@ impl fmt::Debug for EnvironmentConfig {
             .field("bitcoin_rpc_url", &self.bitcoin_rpc_url)
             .field("bitcoin_rpc_user", &self.bitcoin_rpc_user)
             .field("bitcoin_rpc_password", &"[REDACTED]")
+            .field("nostr_relay_url", &self.nostr_relay_url)
             .finish()
     }
 }
@@ -213,6 +227,7 @@ mod test_environment_config {
         assert_eq!(config.bitcoin_rpc_url, "http://127.0.0.1:18443");
         assert_eq!(config.bitcoin_rpc_user, "rpcuser");
         assert_eq!(config.bitcoin_rpc_password, "rpcpassword");
+        assert_eq!(config.nostr_relay_url, "ws://localhost:8080");
     }
 
     #[test]
@@ -229,6 +244,7 @@ mod test_environment_config {
             (BITCOIN_RPC_URL_VARIABLE, "https://btc.local:8332"),
             (BITCOIN_RPC_USER_VARIABLE, "  alice  "),
             (BITCOIN_RPC_PASSWORD_VARIABLE, "  pw with spaces  "),
+            (NOSTR_RELAY_URL_VARIABLE, "wss://relay.example.com"),
         ])
         .unwrap();
         assert_eq!(config.network, Network::Bitcoin);
@@ -240,6 +256,27 @@ mod test_environment_config {
         assert_eq!(config.bitcoin_rpc_url, "https://btc.local:8332");
         assert_eq!(config.bitcoin_rpc_user, "alice");
         assert_eq!(config.bitcoin_rpc_password, "  pw with spaces  ");
+        assert_eq!(config.nostr_relay_url, "wss://relay.example.com");
+    }
+
+    #[test]
+    fn rejects_invalid_nostr_relay_urls() {
+        for invalid in [
+            "ws://",
+            "wss://",
+            "http://localhost:8080",
+            "ws://local host:8080",
+            "localhost:8080",
+        ] {
+            assert_eq!(
+                config_with(&[(NOSTR_RELAY_URL_VARIABLE, invalid)]),
+                Err(ConfigError::InvalidUrl {
+                    variable: NOSTR_RELAY_URL_VARIABLE,
+                    value: invalid.to_string(),
+                    expected_schemes: "ws:// or wss://",
+                })
+            );
+        }
     }
 
     #[test]

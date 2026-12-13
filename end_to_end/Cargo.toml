@@ -7,7 +7,7 @@ edition = "2021"
 bitcoin.workspace = true
 dns_nostr_server = { path = "../dns_nostr_server" }
 dns_nostr_token = { path = "../dns_nostr_token" }
-hickory-proto = "0.24.2"
+hickory-proto.workspace = true
 name_token = { path = "../name_token" }
 nostr-sdk = "0.41.0"
 rand = "0.8.5"

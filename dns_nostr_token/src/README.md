@@ -13,7 +13,7 @@ DNS-Nostr domain layer built on the generic `name_token` crate. It validates DNS
   - `DnsNostrToken { label: Label, nostr_pubkey: nostr_sdk::PublicKey }`.
   - `DnsNostrToken::new(Label, PublicKey) -> Self`.
   - `DnsNostrToken::try_from_inscription(&Inscription) -> Result<Self, DnsNostrTokenFromNameTokenError>`.
-  - `DnsNostrToken::try_from_txout(&TxOut) -> Option<Self>`.
+  - `DnsNostrToken::try_from_txout(&TxOut) -> Option<Self>` and `try_from_txout_with_locking_script(&TxOut) -> Option<(Self, &Script)>`.
   - `DnsNostrToken::to_inscription(&self) -> Inscription` and `impl From<&DnsNostrToken> for Inscription`.
   - `DnsNostrToken::to_script_pubkey(&self, locking_script: &Script) -> Result<ScriptBuf, InscriptionScriptError>`.
   - `DnsNostrToken::verify_mint_transaction(&self, spent_prevouts: &[TxOut], tx: &Transaction) -> Result<(), MintTransactionError>`.

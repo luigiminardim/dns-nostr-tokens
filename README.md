@@ -39,12 +39,12 @@ based on these Name-Tokens.
 
 - **Seed & Key Management (implemented)**: Create or import a BIP39 seed phrase, derive BIP 84 receive addresses, and deterministically derive Name-Token P2PKH addresses and per-label Nostr keys.
 - **Standard Bitcoin Wallet Functions (implemented)**: Sync Standard UTXOs (BIP 84) with Bitcoin Core over JSON-RPC, check spendable balance, and send Bitcoin (`wallet create | import | address | balance | send <address> <btc>`).
-- **DNS-Nostr Name-Token Minting (implemented)**: Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (`wallet token-mint <label>`), embedding `<label>` and its derived Nostr public key in a P2PKH-locked Token UTXO isolated from Standard UTXOs.
+- **DNS-Nostr Name-Token Minting & Sync (implemented)**: Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (`wallet token-mint <label>`), embedding `<label>` and its derived Nostr public key in a P2PKH-locked Token UTXO isolated from Standard UTXOs, with historical Token UTXO recovery on `wallet import` and spend/reorg tracking.
+- **Nostr Integration (implemented)**: Validate and publish RFC 1035 DNS zone files as Nostr kind 1 text notes to a configured Nostr relay (`wallet dns-publish <label> --zone-file <path>`), enabling `dns_nostr_server` to resolve the token's subdomains.
 - **DNS-Nostr Name-Token Management (planned)**:
   - Update the Nostr public key associated with a _DNS-Nostr Name-Token_, effectively changing the owner of the DNS records in the Nostr Network, which requires creating a new inscription.
   - Transfer ownership of _DNS-Nostr Name-Tokens_ to other wallets.
   - Revoke _DNS-Nostr Name-Tokens_.
-- **Nostr Integration (planned)**: Publish DNS records as text notes to a Nostr relay using the Nostr public key. This allows the DNS-Nostr server to fetch records from the Nostr network.
 
 ### DNS-Nostr Server
 
@@ -63,14 +63,16 @@ cargo run -p dns_nostr_wallet -- wallet import <WORDS...>          # or pipe the
 cargo run -p dns_nostr_wallet -- wallet address                    # next BIP 84 receive address
 cargo run -p dns_nostr_wallet -- wallet balance                    # spendable balance in BTC
 cargo run -p dns_nostr_wallet -- wallet send <ADDRESS> <BTC>       # sign and broadcast a Bitcoin transfer
-cargo run -p dns_nostr_wallet -- wallet token-mint <LABEL>         # mint a DNS-Nostr Token on Bitcoin
+cargo run -p dns_nostr_wallet -- wallet token-mint <LABEL>                         # mint a DNS-Nostr Token on Bitcoin
+cargo run -p dns_nostr_wallet -- wallet dns-publish <LABEL> --zone-file <PATH>     # publish a DNS zone file to Nostr
 ```
 
 Configuration is read from `DNS_NOSTR_NETWORK` (`regtest` by default, `testnet`,
 `mainnet`), `DNS_NOSTR_WALLET_DIR` (default `./.data/dns-nostr-wallet`; the
-mnemonic is stored in plain text in `wallet.sqlite`, file mode `0600`), and
+mnemonic is stored in plain text in `wallet.sqlite`, file mode `0600`),
 `DNS_NOSTR_BITCOIN_RPC_URL` / `DNS_NOSTR_BITCOIN_RPC_USER` /
-`DNS_NOSTR_BITCOIN_RPC_PASSWORD`.
+`DNS_NOSTR_BITCOIN_RPC_PASSWORD`, and `DNS_NOSTR_NOSTR_RELAY_URL` (default
+`ws://localhost:8080`).
 
 ## Architecture
 

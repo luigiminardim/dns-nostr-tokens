@@ -1,7 +1,7 @@
 mod lookup_e2e;
 mod mint_e2e;
 mod revoke_e2e;
-mod utils;
+pub(crate) mod utils;
 mod update_e2e;
 
 use crate::utils::{
