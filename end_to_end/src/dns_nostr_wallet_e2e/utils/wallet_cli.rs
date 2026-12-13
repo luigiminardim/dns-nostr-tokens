@@ -36,6 +36,7 @@ impl<'a> WalletCli<'a> {
                 "DNS_NOSTR_BITCOIN_RPC_PASSWORD",
                 &self.config.bitcoin_rpc_password,
             )
+            .env("DNS_NOSTR_NOSTR_RELAY_URL", &self.config.nostr_relay_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         match network {
@@ -84,5 +85,30 @@ impl<'a> WalletCli<'a> {
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub fn run_with_relay_override(
+        &self,
+        wallet_dir: &Path,
+        relay_url: &str,
+        args: &[&str],
+    ) -> Result<Output, String> {
+        let binary = E2eConfig::wallet_binary_path()?;
+        Command::new(binary)
+            .args(args)
+            .env("DNS_NOSTR_WALLET_DIR", wallet_dir)
+            .env("DNS_NOSTR_BITCOIN_RPC_URL", &self.config.bitcoin_rpc_url)
+            .env("DNS_NOSTR_BITCOIN_RPC_USER", &self.config.bitcoin_rpc_user)
+            .env(
+                "DNS_NOSTR_BITCOIN_RPC_PASSWORD",
+                &self.config.bitcoin_rpc_password,
+            )
+            .env("DNS_NOSTR_NOSTR_RELAY_URL", relay_url)
+            .env_remove("DNS_NOSTR_NETWORK")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| format!("failed to execute dns_nostr_wallet: {error}"))
     }
 }

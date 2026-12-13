@@ -49,6 +49,17 @@ impl KeyDerivationPolicy {
         Bip84(*master_key, KeychainKind::Internal)
     }
 
+    /// Derives the 4-level parent `Xpriv` for Name-Token UTXOs at `m/44'/coin'/0'/0x6E616D65`.
+    pub fn name_token_utxo_chain_key(master_key: &Xpriv) -> Result<Xpriv, KeyDerivationError> {
+        let coin_type = match master_key.network {
+            NetworkKind::Main => 0,
+            NetworkKind::Test => 1,
+        };
+        let path = Self::name_token_chain_path(coin_type);
+        let secp = Secp256k1::new();
+        Ok(master_key.derive_priv(&secp, &path)?)
+    }
+
     /// Derives the child `Xpriv` for a Name-Token UTXO at `m/44'/coin'/0'/0x6E616D65/index`.
     pub fn name_token_utxo_key(
         master_key: &Xpriv,
@@ -56,13 +67,9 @@ impl KeyDerivationPolicy {
     ) -> Result<Xpriv, KeyDerivationError> {
         let child_index = ChildNumber::from_normal_idx(index)
             .map_err(|_| KeyDerivationError::InvalidChildIndex(index))?;
-        let coin_type = match master_key.network {
-            NetworkKind::Main => 0,
-            NetworkKind::Test => 1,
-        };
-        let path = Self::name_token_path(coin_type, child_index);
+        let chain_key = Self::name_token_utxo_chain_key(master_key)?;
         let secp = Secp256k1::new();
-        Ok(master_key.derive_priv(&secp, &path)?)
+        Ok(chain_key.derive_priv(&secp, &[child_index])?)
     }
 
     /// Derives the Nostr keypair for a DNS-Nostr label at `m/44'/1237'/0'/0x6E616D65/hash31(label)`.
@@ -87,7 +94,7 @@ impl KeyDerivationPolicy {
         prefix & NON_HARDENED_MASK
     }
 
-    fn name_token_path(coin_type: u32, index: ChildNumber) -> DerivationPath {
+    fn name_token_chain_path(coin_type: u32) -> DerivationPath {
         const NAME_TOKEN_PURPOSE: u32 = 44;
         const FIRST_ACCOUNT: u32 = 0;
         // ASCII `"name"`: the chain level that keeps Name-Token UTXOs and their Nostr
@@ -99,8 +106,13 @@ impl KeyDerivationPolicy {
             ChildNumber::from_hardened_idx(coin_type).unwrap(),
             ChildNumber::from_hardened_idx(FIRST_ACCOUNT).unwrap(),
             ChildNumber::from_normal_idx(NAME_TOKEN_CHAIN).unwrap(),
-            index,
         ])
+    }
+
+    fn name_token_path(coin_type: u32, index: ChildNumber) -> DerivationPath {
+        let mut children: Vec<ChildNumber> = Self::name_token_chain_path(coin_type).into();
+        children.push(index);
+        DerivationPath::from(children)
     }
 }
 
@@ -203,5 +215,21 @@ mod test_key_derivation_policy {
     fn hash31_of_alice_matches_expected() {
         let label = Label::new("alice").unwrap();
         assert_eq!(KeyDerivationPolicy::hash31(&label), 1_026_581_541);
+    }
+
+    #[test]
+    fn name_token_utxo_chain_key_matches_utxo_key_children() {
+        let secp = Secp256k1::new();
+        for network in [Network::Bitcoin, Network::Regtest] {
+            let master = master_key(network);
+            let chain_key = KeyDerivationPolicy::name_token_utxo_chain_key(&master).unwrap();
+            for index in [0u32, 1, 19] {
+                let expected = KeyDerivationPolicy::name_token_utxo_key(&master, index).unwrap();
+                let child = chain_key
+                    .derive_priv(&secp, &[ChildNumber::from_normal_idx(index).unwrap()])
+                    .unwrap();
+                assert_eq!(child, expected);
+            }
+        }
     }
 }

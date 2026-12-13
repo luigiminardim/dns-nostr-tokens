@@ -3,6 +3,7 @@ pub mod get_balance_usecase;
 pub mod get_receive_address_usecase;
 pub mod import_wallet_usecase;
 pub mod mint_token_usecase;
+pub mod publish_dns_usecase;
 pub mod send_bitcoin_usecase;
 
 use std::time::{SystemTime, UNIX_EPOCH};

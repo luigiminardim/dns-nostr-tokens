@@ -144,7 +144,10 @@ impl fmt::Display for MintTokenUsecaseError {
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
             Self::LabelAlreadyMinted(label) => {
-                write!(formatter, "label `{label}` is already minted in this wallet")
+                write!(
+                    formatter,
+                    "wallet already holds an active token UTXO for label `{label}`"
+                )
             }
             Self::InsufficientFunds {
                 needed,
@@ -533,6 +536,91 @@ mod test_mint_token_usecase {
         assert_eq!(reloaded.next_token_derivation_index(), 2);
         assert_eq!(reloaded.token_outputs().len(), 2);
         assert_eq!(reloaded.token_outputs()[0].derivation_index, 0);
+        assert_eq!(reloaded.token_outputs()[1].derivation_index, 1);
+    }
+
+    #[test]
+    fn allows_reminting_after_confirmed_token_is_spent() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        );
+
+        let tx1 = use_case.execute("alice").unwrap();
+        let mint_tx = blockchain.broadcasted_txs()[0].clone();
+
+        // Confirm the mint in block 2.
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_002,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 2,
+                },
+                txdata: vec![mint_tx.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        // While Confirmed, re-minting is still blocked.
+        let err = use_case.execute("alice").unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
+        );
+
+        // Spend the confirmed token in block 3 -> re-mint succeeds at index 1.
+        let spend_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint { txid: tx1, vout: 0 },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(500),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block3 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_003,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 3,
+                },
+                txdata: vec![spend_tx.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block3, 3, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        let tx2 = use_case.execute("alice").unwrap();
+        assert_ne!(tx1, tx2);
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.next_token_derivation_index(), 2);
+        assert_eq!(reloaded.token_outputs().len(), 2);
+        assert!(matches!(
+            reloaded.token_outputs()[0].status,
+            TokenOutputStatus::Spent { .. }
+        ));
+        assert_eq!(reloaded.token_outputs()[1].status, TokenOutputStatus::Pending);
         assert_eq!(reloaded.token_outputs()[1].derivation_index, 1);
     }
 }

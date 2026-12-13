@@ -5,7 +5,7 @@ Black-box end-to-end test suite for `dns_nostr_server`, organized by Name-Token 
 
 ## Interface
 - [`mod.rs`](./mod.rs): `pub async fn run_all(config: &E2eConfig, bitcoin_client: &RegtestBitcoinClient) -> Result<usize, ScenarioError>` — starts `ManagedServer`, runs all 4 feature suites sequentially (5 scenarios total), prints captured server stderr on failure, and stops/reaps the server on exit.
-- `utils/`: `ManagedServer` (`server_process.rs`), `DnsClient` (`dns_client.rs`), `unique_label`/`fqdn_for` (`labels.rs`), `publish_txt_zone_file` (`nostr_publisher.rs`), `TokenTxClient`/`TokenUtxo`/`build_token_script_pubkey` (`token_tx.rs`).
+- `pub(crate) mod utils`: `ManagedServer` (`server_process.rs`), `DnsClient` (`dns_client.rs`), `unique_label`/`fqdn_for` (`labels.rs`), `publish_txt_zone_file` (`nostr_publisher.rs`), `TokenTxClient`/`TokenUtxo`/`build_token_script_pubkey` (`token_tx.rs`).
 - `lookup_e2e/`: `not_found_returns_nxdomain`.
 - `mint_e2e/`: `minted_resolves_txt_pubkey`, `first_is_root_ignores_competing_mint`.
 - `update_e2e/`: `updated_rotates_to_new_nostr_pubkey`.

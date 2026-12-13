@@ -613,7 +613,9 @@ dependencies = [
  "bitcoin",
  "clap",
  "dns_nostr_token",
+ "hickory-proto",
  "nostr-sdk",
+ "tokio",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ members = [
 async-trait = "0.1.83"
 bdk_bitcoind_rpc = "0.22.0"
 bitcoin = "0.32.6"
+hickory-proto = "0.24.2"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 tokio = { version = "1.39.3", features = [

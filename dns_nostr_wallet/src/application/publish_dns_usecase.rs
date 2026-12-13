@@ -1,0 +1,548 @@
+use crate::domain::blockchain_port::BlockchainPort;
+use crate::domain::dns_nostr_wallet::WalletError;
+use crate::domain::name_token_wallet_repository::{
+    NameTokenWalletRepository, WalletRepositoryError,
+};
+use crate::domain::nostr_relay_port::{NostrRelayError, NostrRelayPort};
+use crate::domain::sync_service::{SyncService, SyncServiceError};
+use crate::domain::zone_file::{ZoneFile, ZoneFileError};
+use bitcoin::Network;
+use dns_nostr_token::label::{InvalidLabel, Label};
+use nostr_sdk::{EventId, PublicKey};
+use std::fmt;
+use std::sync::Arc;
+
+/// Use case: validate a DNS label and zone file locally, sync and persist Bitcoin state,
+/// verify a confirmed matching-pubkey Token UTXO, sign a Nostr kind 1 event, and publish it.
+pub struct PublishDnsUsecase {
+    network: Network,
+    repository: Arc<dyn NameTokenWalletRepository>,
+    blockchain: Arc<dyn BlockchainPort>,
+    sync_service: Arc<SyncService>,
+    nostr_relay: Arc<dyn NostrRelayPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishDnsUsecaseError {
+    InvalidLabel(InvalidLabel),
+    InvalidZoneFile(ZoneFileError),
+    WalletNotFound,
+    NetworkMismatch {
+        configured: Network,
+        stored: Network,
+    },
+    Sync(SyncServiceError),
+    TokenNotFound(Label),
+    TokenPendingConfirmation(Label),
+    TokenSpent(Label),
+    TokenEvicted(Label),
+    TokenPubkeyMismatch {
+        label: Label,
+        expected: PublicKey,
+    },
+    NostrRelay(NostrRelayError),
+    Wallet(String),
+}
+
+impl PublishDnsUsecase {
+    pub fn new(
+        network: Network,
+        repository: Arc<dyn NameTokenWalletRepository>,
+        blockchain: Arc<dyn BlockchainPort>,
+        sync_service: Arc<SyncService>,
+        nostr_relay: Arc<dyn NostrRelayPort>,
+    ) -> Self {
+        Self {
+            network,
+            repository,
+            blockchain,
+            sync_service,
+            nostr_relay,
+        }
+    }
+
+    pub fn execute(
+        &self,
+        label: &str,
+        raw_zone_file: &str,
+    ) -> Result<EventId, PublishDnsUsecaseError> {
+        let label = Label::new(label).map_err(PublishDnsUsecaseError::InvalidLabel)?;
+        let zone_file =
+            ZoneFile::parse(&label, raw_zone_file).map_err(PublishDnsUsecaseError::InvalidZoneFile)?;
+
+        let mut wallet = self
+            .repository
+            .load()?
+            .ok_or(PublishDnsUsecaseError::WalletNotFound)?;
+        if wallet.network() != self.network {
+            return Err(PublishDnsUsecaseError::NetworkMismatch {
+                configured: self.network,
+                stored: wallet.network(),
+            });
+        }
+
+        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.repository.save(&mut wallet)?;
+
+        let event = wallet.sign_dns_zone_event(&label, &zone_file)?;
+        let event_id = self.nostr_relay.publish_event(&event)?;
+        Ok(event_id)
+    }
+}
+
+impl From<WalletRepositoryError> for PublishDnsUsecaseError {
+    fn from(error: WalletRepositoryError) -> Self {
+        Self::Wallet(error.to_string())
+    }
+}
+
+impl From<SyncServiceError> for PublishDnsUsecaseError {
+    fn from(error: SyncServiceError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+impl From<NostrRelayError> for PublishDnsUsecaseError {
+    fn from(error: NostrRelayError) -> Self {
+        Self::NostrRelay(error)
+    }
+}
+
+impl From<WalletError> for PublishDnsUsecaseError {
+    fn from(error: WalletError) -> Self {
+        match error {
+            WalletError::TokenNotFound(label) => Self::TokenNotFound(label),
+            WalletError::TokenPendingConfirmation(label) => Self::TokenPendingConfirmation(label),
+            WalletError::TokenSpent(label) => Self::TokenSpent(label),
+            WalletError::TokenEvicted(label) => Self::TokenEvicted(label),
+            WalletError::TokenPubkeyMismatch { label, expected } => {
+                Self::TokenPubkeyMismatch { label, expected }
+            }
+            other => Self::Wallet(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for PublishDnsUsecaseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLabel(error) => write!(formatter, "invalid DNS label: {error}"),
+            Self::InvalidZoneFile(error) => write!(formatter, "{error}"),
+            Self::WalletNotFound => write!(
+                formatter,
+                "no wallet found; run `wallet create` or `wallet import` first"
+            ),
+            Self::NetworkMismatch { configured, stored } => write!(
+                formatter,
+                "configured network ({configured}) does not match stored wallet network ({stored})"
+            ),
+            Self::Sync(error) => write!(formatter, "{error}"),
+            Self::TokenNotFound(label) => {
+                write!(formatter, "no token found in this wallet for label `{label}`")
+            }
+            Self::TokenPendingConfirmation(label) => write!(
+                formatter,
+                "token for label `{label}` is pending confirmation; wait for at least 1 Bitcoin confirmation before publishing"
+            ),
+            Self::TokenSpent(label) => write!(
+                formatter,
+                "token for label `{label}` has been spent and can no longer be published"
+            ),
+            Self::TokenEvicted(label) => write!(
+                formatter,
+                "mint transaction for label `{label}` was evicted from the mempool"
+            ),
+            Self::TokenPubkeyMismatch { label, expected } => write!(
+                formatter,
+                "confirmed token for label `{label}` does not match this wallet's derived Nostr public key ({expected})"
+            ),
+            Self::NostrRelay(error) => write!(formatter, "{error}"),
+            Self::Wallet(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PublishDnsUsecaseError {}
+
+#[cfg(test)]
+mod test_publish_dns_usecase {
+    use super::*;
+    use crate::adapters::sqlite_name_token_wallet_repository::SqliteNameTokenWalletRepository;
+    use crate::domain::blockchain_port::{BlockchainError, FakeBlockchain};
+    use crate::domain::dns_nostr_wallet::DnsNostrWallet;
+    use crate::domain::key_derivation_policy::KeyDerivationPolicy;
+    use crate::domain::nostr_relay_port::FakeNostrRelay;
+    use bip39::Mnemonic;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::bip32::Xpriv;
+    use bitcoin::block::{Header, Version as BlockVersion};
+    use bitcoin::hashes::Hash;
+    use bitcoin::secp256k1::Secp256k1;
+    use bitcoin::transaction::Version as TxVersion;
+    use bitcoin::{
+        Amount, Block, BlockHash, CompactTarget, CompressedPublicKey, OutPoint, ScriptBuf,
+        Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
+    };
+    use dns_nostr_token::dns_nostr_token::DnsNostrToken;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon abandon abandon about";
+    const VALID_ZONE: &str = "\
+@ IN SOA . admin.example.com. 1 3600 600 86400 300
+text IN TXT \"hello\"
+";
+
+    struct CountingRepository {
+        inner: Arc<dyn NameTokenWalletRepository>,
+        load_calls: AtomicUsize,
+        save_calls: AtomicUsize,
+    }
+
+    impl CountingRepository {
+        fn new(inner: Arc<dyn NameTokenWalletRepository>) -> Self {
+            Self {
+                inner,
+                load_calls: AtomicUsize::new(0),
+                save_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn load_calls(&self) -> usize {
+            self.load_calls.load(Ordering::SeqCst)
+        }
+
+        fn save_calls(&self) -> usize {
+            self.save_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl NameTokenWalletRepository for CountingRepository {
+        fn create(
+            &self,
+            mnemonic: &Mnemonic,
+            wallet: &mut DnsNostrWallet,
+        ) -> Result<(), WalletRepositoryError> {
+            self.inner.create(mnemonic, wallet)
+        }
+
+        fn save(&self, wallet: &mut DnsNostrWallet) -> Result<(), WalletRepositoryError> {
+            self.save_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.save(wallet)
+        }
+
+        fn load(&self) -> Result<Option<DnsNostrWallet>, WalletRepositoryError> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.load()
+        }
+    }
+
+    fn make_block(prev_blockhash: BlockHash, nonce: u32, txdata: Vec<Transaction>) -> Block {
+        Block {
+            header: Header {
+                version: BlockVersion::TWO,
+                prev_blockhash,
+                merkle_root: TxMerkleNode::all_zeros(),
+                time: 1_700_000_000 + nonce,
+                bits: CompactTarget::from_consensus(0x207f_ffff),
+                nonce,
+            },
+            txdata,
+        }
+    }
+
+    fn make_token_tx(label: &str, nostr_pubkey: PublicKey, index: u32, prev_tag: u8) -> Transaction {
+        let mnemonic = Mnemonic::parse(MNEMONIC).unwrap();
+        let master = Xpriv::new_master(Network::Regtest, &mnemonic.to_seed("")).unwrap();
+        let derived = KeyDerivationPolicy::name_token_utxo_key(&master, index).unwrap();
+        let secp = Secp256k1::new();
+        let pubkey_hash =
+            CompressedPublicKey(derived.private_key.public_key(&secp)).pubkey_hash();
+        let locking_script = ScriptBuf::new_p2pkh(&pubkey_hash);
+        let token = DnsNostrToken::new(Label::new(label).unwrap(), nostr_pubkey);
+        let script_pubkey = token.to_script_pubkey(&locking_script).unwrap();
+        Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([prev_tag; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: script_pubkey.minimal_non_dust(),
+                script_pubkey,
+            }],
+        }
+    }
+
+    fn alice_pubkey() -> PublicKey {
+        let mnemonic = Mnemonic::parse(MNEMONIC).unwrap();
+        let master = Xpriv::new_master(Network::Regtest, &mnemonic.to_seed("")).unwrap();
+        KeyDerivationPolicy::nostr_key(&master, &Label::new("alice").unwrap())
+            .unwrap()
+            .public_key()
+    }
+
+    fn init_wallet() -> Arc<dyn NameTokenWalletRepository> {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = Mnemonic::parse(MNEMONIC).unwrap();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+        Arc::new(repo)
+    }
+
+    #[test]
+    fn fails_fast_on_invalid_label_and_invalid_zone_with_zero_io() {
+        let repo = Arc::new(CountingRepository::new(init_wallet()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::new());
+        let use_case = PublishDnsUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        );
+
+        assert!(matches!(
+            use_case.execute("Bad_Label", VALID_ZONE),
+            Err(PublishDnsUsecaseError::InvalidLabel(_))
+        ));
+        assert!(matches!(
+            use_case.execute("alice", ""),
+            Err(PublishDnsUsecaseError::InvalidZoneFile(ZoneFileError::Empty))
+        ));
+        assert_eq!(repo.load_calls(), 0);
+        assert_eq!(repo.save_calls(), 0);
+        assert_eq!(blockchain.sync_calls(), 0);
+        assert_eq!(relay.call_count(), 0);
+    }
+
+    #[test]
+    fn returns_wallet_not_found_and_network_mismatch() {
+        let empty_repo: Arc<dyn NameTokenWalletRepository> =
+            Arc::new(SqliteNameTokenWalletRepository::in_memory().unwrap());
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::new());
+
+        let err = PublishDnsUsecase::new(
+            Network::Regtest,
+            empty_repo,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(err, PublishDnsUsecaseError::WalletNotFound);
+
+        let regtest_repo = init_wallet();
+        let err = PublishDnsUsecase::new(
+            Network::Bitcoin,
+            regtest_repo,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PublishDnsUsecaseError::NetworkMismatch {
+                configured: Network::Bitcoin,
+                stored: Network::Regtest,
+            }
+        );
+        assert_eq!(blockchain.sync_calls(), 0);
+        assert_eq!(relay.call_count(), 0);
+    }
+
+    #[test]
+    fn persists_sync_state_once_on_happy_path_and_publishes_verified_event() {
+        let repo = Arc::new(CountingRepository::new(init_wallet()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::new());
+
+        let tx = make_token_tx("alice", alice_pubkey(), 0, 1);
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![tx.clone()]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let event_id = PublishDnsUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap();
+
+        assert_eq!(repo.save_calls(), 1);
+        assert_eq!(relay.call_count(), 1);
+        let published = relay.published_events();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].id, event_id);
+        assert!(published[0].verify().is_ok());
+        assert_eq!(published[0].content, VALID_ZONE);
+
+        let reloaded = repo.load().unwrap().unwrap();
+        assert_eq!(reloaded.latest_checkpoint().height(), 1);
+        assert_eq!(reloaded.token_outputs().len(), 1);
+    }
+
+    #[test]
+    fn persists_sync_state_even_when_ownership_check_or_relay_publish_fails() {
+        let repo = init_wallet();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::with_error(NostrRelayError::Timeout(
+            "timed out".into(),
+        )));
+
+        // Case 1: ownership check fails (TokenNotFound), sync height 1 still persisted.
+        blockchain.set_sync_hook(|wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        let err = PublishDnsUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PublishDnsUsecaseError::TokenNotFound(Label::new("alice").unwrap())
+        );
+        assert_eq!(repo.load().unwrap().unwrap().latest_checkpoint().height(), 1);
+
+        // Case 2: relay publish fails, sync height 2 still persisted.
+        let tx = make_token_tx("alice", alice_pubkey(), 0, 2);
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = make_block(tip.hash, 2, vec![tx.clone()]);
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        let err = PublishDnsUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PublishDnsUsecaseError::NostrRelay(NostrRelayError::Timeout("timed out".into()))
+        );
+        assert_eq!(repo.load().unwrap().unwrap().latest_checkpoint().height(), 2);
+    }
+
+    #[test]
+    fn propagates_all_five_token_ownership_errors_and_relay_errors() {
+        let alice = Label::new("alice").unwrap();
+        let expected_pk = alice_pubkey();
+        let foreign_pk = nostr_sdk::Keys::generate().public_key();
+
+        // TokenNotFound
+        let repo = init_wallet();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let relay = Arc::new(FakeNostrRelay::new());
+        let uc = PublishDnsUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+            Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
+        );
+        assert_eq!(
+            uc.execute("alice", VALID_ZONE).unwrap_err(),
+            PublishDnsUsecaseError::TokenNotFound(alice.clone())
+        );
+
+        // TokenPubkeyMismatch
+        let tx_foreign = make_token_tx("alice", foreign_pk, 0, 1);
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![tx_foreign.clone()]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        assert_eq!(
+            uc.execute("alice", VALID_ZONE).unwrap_err(),
+            PublishDnsUsecaseError::TokenPubkeyMismatch {
+                label: alice.clone(),
+                expected: expected_pk,
+            }
+        );
+
+        // TokenSpent
+        let tx_owned = make_token_tx("alice", expected_pk, 1, 2);
+        let spend_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: tx_owned.compute_txid(),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(500),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let repo_spent = init_wallet();
+        let bc_spent = Arc::new(FakeBlockchain::new());
+        bc_spent.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![tx_owned.clone(), spend_tx.clone()]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        let uc_spent = PublishDnsUsecase::new(
+            Network::Regtest,
+            repo_spent,
+            bc_spent,
+            Arc::new(SyncService),
+            Arc::new(FakeNostrRelay::new()),
+        );
+        assert_eq!(
+            uc_spent.execute("alice", VALID_ZONE).unwrap_err(),
+            PublishDnsUsecaseError::TokenSpent(alice.clone())
+        );
+
+        // TokenPendingConfirmation & TokenEvicted via From<WalletError>
+        assert_eq!(
+            PublishDnsUsecaseError::from(WalletError::TokenPendingConfirmation(alice.clone())),
+            PublishDnsUsecaseError::TokenPendingConfirmation(alice.clone())
+        );
+        assert_eq!(
+            PublishDnsUsecaseError::from(WalletError::TokenEvicted(alice.clone())),
+            PublishDnsUsecaseError::TokenEvicted(alice)
+        );
+    }
+}

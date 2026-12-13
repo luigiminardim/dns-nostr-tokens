@@ -6,8 +6,18 @@ use dns_nostr_token::dns_nostr_token::DnsNostrToken;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenOutputStatus {
     Pending,
-    Confirmed { block_id: BlockId, blockindex: usize },
-    Evicted { evicted_at: u64 },
+    Confirmed {
+        block_id: BlockId,
+        blockindex: usize,
+    },
+    Spent {
+        confirmed_block_id: BlockId,
+        confirmed_blockindex: usize,
+        spent_block_id: BlockId,
+    },
+    Evicted {
+        evicted_at: u64,
+    },
 }
 
 /// Persisted Token UTXO owned by `DnsNostrWallet` on chain `m/44'/coin'/0'/0x6E616D65/i`.
@@ -20,8 +30,15 @@ pub struct DnsNostrTokenOutput {
 }
 
 impl DnsNostrTokenOutput {
-    pub fn is_canonical(&self) -> bool {
-        !matches!(self.status, TokenOutputStatus::Evicted { .. })
+    pub fn is_unspent_active(&self) -> bool {
+        matches!(
+            self.status,
+            TokenOutputStatus::Pending | TokenOutputStatus::Confirmed { .. }
+        )
+    }
+
+    pub fn is_confirmed_unspent(&self) -> bool {
+        matches!(self.status, TokenOutputStatus::Confirmed { .. })
     }
 
     pub fn dns_nostr_token(&self) -> Option<DnsNostrToken> {
@@ -84,24 +101,42 @@ mod test_dns_nostr_token_output {
     }
 
     #[test]
-    fn is_canonical_reflects_pending_confirmed_and_evicted_statuses() {
+    fn status_predicates_reflect_pending_confirmed_spent_and_evicted_statuses() {
         let (pending, _) = sample_token_output(1, TokenOutputStatus::Pending);
-        assert!(pending.is_canonical());
+        assert!(pending.is_unspent_active());
+        assert!(!pending.is_confirmed_unspent());
 
+        let confirmed_block = BlockId {
+            height: 10,
+            hash: BlockHash::from_byte_array([2; 32]),
+        };
         let (confirmed, _) = sample_token_output(
             2,
             TokenOutputStatus::Confirmed {
-                block_id: BlockId {
-                    height: 10,
-                    hash: BlockHash::from_byte_array([2; 32]),
-                },
+                block_id: confirmed_block,
                 blockindex: 1,
             },
         );
-        assert!(confirmed.is_canonical());
+        assert!(confirmed.is_unspent_active());
+        assert!(confirmed.is_confirmed_unspent());
 
-        let (evicted, _) = sample_token_output(3, TokenOutputStatus::Evicted { evicted_at: 1234 });
-        assert!(!evicted.is_canonical());
+        let (spent, _) = sample_token_output(
+            3,
+            TokenOutputStatus::Spent {
+                confirmed_block_id: confirmed_block,
+                confirmed_blockindex: 1,
+                spent_block_id: BlockId {
+                    height: 11,
+                    hash: BlockHash::from_byte_array([3; 32]),
+                },
+            },
+        );
+        assert!(!spent.is_unspent_active());
+        assert!(!spent.is_confirmed_unspent());
+
+        let (evicted, _) = sample_token_output(4, TokenOutputStatus::Evicted { evicted_at: 1234 });
+        assert!(!evicted.is_unspent_active());
+        assert!(!evicted.is_confirmed_unspent());
     }
 
     #[test]

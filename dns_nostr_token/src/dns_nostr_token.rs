@@ -52,9 +52,14 @@ impl DnsNostrToken {
         })
     }
 
+    pub fn try_from_txout_with_locking_script(txout: &TxOut) -> Option<(Self, &Script)> {
+        let (inscription, locking_script) = Inscription::from_txout_with_locking_script(txout)?;
+        let token = Self::try_from_inscription(&inscription).ok()?;
+        Some((token, locking_script))
+    }
+
     pub fn try_from_txout(txout: &TxOut) -> Option<Self> {
-        let inscription = Inscription::from_txout(txout)?;
-        Self::try_from_inscription(&inscription).ok()
+        Self::try_from_txout_with_locking_script(txout).map(|(token, _)| token)
     }
 
     pub fn to_inscription(&self) -> Inscription {
@@ -289,5 +294,38 @@ mod test_dns_nostr_token {
             token.verify_mint_transaction(&[token_txout], &tx),
             Err(MintTransactionError::InscribedInput { index: 0 })
         );
+    }
+
+    #[test]
+    fn test_try_from_txout_with_locking_script_round_trip_and_op_return_rejection() {
+        use bitcoin::opcodes::all::OP_RETURN;
+
+        let p2pkh = p2pkh_locking_script();
+        let token = DnsNostrToken::new(
+            Label::new("alice").unwrap(),
+            nostr_sdk::Keys::generate().public_key(),
+        );
+
+        let valid_txout = TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: token.to_script_pubkey(&p2pkh).unwrap(),
+        };
+        let (parsed, locking_script) =
+            DnsNostrToken::try_from_txout_with_locking_script(&valid_txout)
+                .expect("valid token txout should parse");
+        assert_eq!(parsed, token);
+        assert_eq!(locking_script.as_bytes(), p2pkh.as_bytes());
+
+        let mut forged_locking = vec![OP_RETURN.to_u8()];
+        forged_locking.extend_from_slice(p2pkh.as_bytes());
+        let forged_txout = TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: token
+                .to_script_pubkey(&ScriptBuf::from_bytes(forged_locking))
+                .unwrap(),
+        };
+        let (_, forged_script) = DnsNostrToken::try_from_txout_with_locking_script(&forged_txout)
+            .expect("inscription before OP_RETURN still parses");
+        assert_ne!(forged_script.as_bytes(), p2pkh.as_bytes());
     }
 }
