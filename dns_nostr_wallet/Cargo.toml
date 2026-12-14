@@ -10,6 +10,6 @@ bitcoin.workspace = true
 bdk_wallet = { version = "2.3", features = ["rusqlite"] }
 clap = { version = "4", features = ["derive"] }
 dns_nostr_token = { path = "../dns_nostr_token" }
-hickory-proto.workspace = true
+hickory-proto = { workspace = true, features = ["text-parsing"] }
 nostr-sdk = "0.41.0"
 tokio.workspace = true
