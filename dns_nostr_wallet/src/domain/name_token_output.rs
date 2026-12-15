@@ -1,8 +1,9 @@
 use bdk_wallet::chain::BlockId;
 use bitcoin::{OutPoint, TxOut};
 use dns_nostr_token::dns_nostr_token::DnsNostrToken;
+use name_token::inscription::Inscription;
 
-/// Lifecycle status of a wallet-owned DNS-Nostr Token UTXO.
+/// Lifecycle status of a wallet-owned Name-Token UTXO.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenOutputStatus {
     Pending,
@@ -20,16 +21,16 @@ pub enum TokenOutputStatus {
     },
 }
 
-/// Persisted Token UTXO owned by `DnsNostrWallet` on chain `m/44'/coin'/0'/0x6E616D65/i`.
+/// Persisted Name-Token UTXO owned by `DnsNostrWallet` on chain `m/44'/coin'/0'/0x6E616D65/i`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DnsNostrTokenOutput {
+pub struct NameTokenOutput {
     pub outpoint: OutPoint,
     pub txout: TxOut,
     pub derivation_index: u32,
     pub status: TokenOutputStatus,
 }
 
-impl DnsNostrTokenOutput {
+impl NameTokenOutput {
     pub fn is_unspent_active(&self) -> bool {
         matches!(
             self.status,
@@ -41,8 +42,13 @@ impl DnsNostrTokenOutput {
         matches!(self.status, TokenOutputStatus::Confirmed { .. })
     }
 
+    pub fn inscription(&self) -> Option<Inscription> {
+        Inscription::from_txout(&self.txout)
+    }
+
     pub fn dns_nostr_token(&self) -> Option<DnsNostrToken> {
-        DnsNostrToken::try_from_txout(&self.txout)
+        self.inscription()
+            .and_then(|inscription| DnsNostrToken::try_from_inscription(&inscription).ok())
     }
 }
 
@@ -50,7 +56,7 @@ impl DnsNostrTokenOutput {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StagedTokenChanges {
     pub next_derivation_index: Option<u32>,
-    pub upserted_outputs: Vec<DnsNostrTokenOutput>,
+    pub upserted_outputs: Vec<NameTokenOutput>,
 }
 
 impl StagedTokenChanges {
@@ -58,7 +64,7 @@ impl StagedTokenChanges {
         self.next_derivation_index.is_none() && self.upserted_outputs.is_empty()
     }
 
-    pub fn stage_upsert(&mut self, output: DnsNostrTokenOutput) {
+    pub fn stage_upsert(&mut self, output: NameTokenOutput) {
         if let Some(existing) = self
             .upserted_outputs
             .iter_mut()
@@ -71,21 +77,40 @@ impl StagedTokenChanges {
     }
 }
 
+/// Confirmation status of an active owned Name-Token in read projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTokenStatus {
+    Pending,
+    Confirmed { block_height: u32, confirmations: u32 },
+}
+
+/// Pure domain read projection of an active owned Name-Token UTXO.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedNameToken {
+    pub label: name_token::label::Label,
+    pub outpoint: OutPoint,
+    pub status: ActiveTokenStatus,
+    pub nostr_pubkey: Option<nostr_sdk::PublicKey>,
+}
+
 #[cfg(test)]
-mod test_dns_nostr_token_output {
+mod test_name_token_output {
     use super::*;
     use bitcoin::hashes::Hash;
     use bitcoin::{Amount, BlockHash, PubkeyHash, ScriptBuf, Txid};
-    use dns_nostr_token::label::Label;
+    use dns_nostr_token::label::Label as DnsLabel;
+    use name_token::inscription::InscriptionSection;
+    use name_token::label::Label as NameLabel;
+    use name_token::script_push::ScriptPush;
 
-    fn sample_token_output(seed: u8, status: TokenOutputStatus) -> (DnsNostrTokenOutput, DnsNostrToken) {
+    fn sample_token_output(seed: u8, status: TokenOutputStatus) -> (NameTokenOutput, DnsNostrToken) {
         let token = DnsNostrToken::new(
-            Label::new("alice").unwrap(),
+            DnsLabel::new("alice").unwrap(),
             nostr_sdk::Keys::generate().public_key(),
         );
         let locking_script = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([seed; 20]));
         let script_pubkey = token.to_script_pubkey(&locking_script).unwrap();
-        let output = DnsNostrTokenOutput {
+        let output = NameTokenOutput {
             outpoint: OutPoint {
                 txid: Txid::from_byte_array([seed; 32]),
                 vout: 0,
@@ -98,6 +123,23 @@ mod test_dns_nostr_token_output {
             status,
         };
         (output, token)
+    }
+
+    fn output_with_inscription(seed: u8, inscription: &Inscription) -> NameTokenOutput {
+        let locking_script = ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([seed; 20]));
+        let script_pubkey = inscription.to_script_pubkey(&locking_script).unwrap();
+        NameTokenOutput {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([seed; 32]),
+                vout: 0,
+            },
+            txout: TxOut {
+                value: script_pubkey.minimal_non_dust(),
+                script_pubkey,
+            },
+            derivation_index: u32::from(seed),
+            status: TokenOutputStatus::Pending,
+        }
     }
 
     #[test]
@@ -140,13 +182,39 @@ mod test_dns_nostr_token_output {
     }
 
     #[test]
-    fn dns_nostr_token_parses_inscribed_txout_and_returns_none_for_plain_script() {
-        let (output, expected_token) = sample_token_output(4, TokenOutputStatus::Pending);
-        assert_eq!(output.dns_nostr_token(), Some(expected_token));
+    fn inscription_and_dns_nostr_token_handle_dns_name_only_non_dns_and_plain_scripts() {
+        let (dns_output, expected_token) = sample_token_output(4, TokenOutputStatus::Pending);
+        assert_eq!(dns_output.dns_nostr_token(), Some(expected_token.clone()));
+        assert_eq!(
+            dns_output.inscription().unwrap().label.as_bytes(),
+            expected_token.label.as_bytes()
+        );
 
-        let plain = DnsNostrTokenOutput {
+        let name_only_inscription = Inscription {
+            label: NameLabel::try_new(b"bob".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let name_only_output = output_with_inscription(5, &name_only_inscription);
+        assert_eq!(name_only_output.inscription(), Some(name_only_inscription));
+        assert_eq!(name_only_output.dns_nostr_token(), None);
+
+        let non_dns_with_section = Inscription {
+            label: NameLabel::try_new(b"ALICE".to_vec()).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from_bytes(b"dns-nostr".to_vec()).unwrap(),
+                vec![ScriptPush::try_from_bytes(
+                    nostr_sdk::Keys::generate().public_key().to_bytes().to_vec(),
+                )
+                .unwrap()],
+            )],
+        };
+        let non_dns_output = output_with_inscription(6, &non_dns_with_section);
+        assert_eq!(non_dns_output.inscription(), Some(non_dns_with_section));
+        assert_eq!(non_dns_output.dns_nostr_token(), None);
+
+        let plain = NameTokenOutput {
             outpoint: OutPoint {
-                txid: Txid::from_byte_array([5; 32]),
+                txid: Txid::from_byte_array([7; 32]),
                 vout: 0,
             },
             txout: TxOut {
@@ -156,6 +224,7 @@ mod test_dns_nostr_token_output {
             derivation_index: 0,
             status: TokenOutputStatus::Pending,
         };
+        assert_eq!(plain.inscription(), None);
         assert_eq!(plain.dns_nostr_token(), None);
     }
 

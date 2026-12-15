@@ -11,6 +11,7 @@ hickory-proto.workspace = true
 name_token = { path = "../name_token" }
 nostr-sdk = "0.41.0"
 rand = "0.8.5"
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

@@ -614,7 +614,10 @@ dependencies = [
  "clap",
  "dns_nostr_token",
  "hickory-proto",
+ "name_token",
  "nostr-sdk",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -636,6 +639,7 @@ dependencies = [
  "name_token",
  "nostr-sdk",
  "rand 0.8.5",
+ "serde_json",
  "tokio",
 ]
 

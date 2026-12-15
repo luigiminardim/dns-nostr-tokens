@@ -4,12 +4,16 @@ use crate::application::get_receive_address_usecase::{
     GetReceiveAddressUsecase, GetReceiveAddressUsecaseError,
 };
 use crate::application::import_wallet_usecase::{ImportWalletUsecase, ImportWalletUsecaseError};
+use crate::application::list_tokens_usecase::{ListTokensUsecase, ListTokensUsecaseError};
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
+use crate::domain::name_token_output::{ActiveTokenStatus, OwnedNameToken};
 use crate::domain::zone_file::MAX_ZONE_FILE_BYTES;
+use bitcoin::hex::DisplayHex;
 use bitcoin::Denomination;
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
@@ -54,6 +58,9 @@ pub enum WalletCommand {
         /// DNS label to mint (RFC-1034 lowercase ASCII)
         label: String,
     },
+    /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON.
+    /// Does not check global First-is-Root uniqueness or verify that a `nostr_pubkey` is publishable by this wallet.
+    TokenList,
     /// Publish an RFC 1035 DNS zone file to Nostr for a confirmed DNS-Nostr Token.
     /// Requires at least 1 Bitcoin confirmation. Nostr kind 1 events have 1-second
     /// `created_at` resolution, so two publishes within the same second may not replace each other.
@@ -74,7 +81,9 @@ pub enum CliControllerError {
     GetBalance(GetBalanceUsecaseError),
     SendBitcoin(SendBitcoinUsecaseError),
     MintToken(MintTokenUsecaseError),
+    ListTokens(ListTokensUsecaseError),
     PublishDns(PublishDnsUsecaseError),
+    Serialization(String),
     ReadingStdin(io::ErrorKind),
     ReadingZoneFile { path: PathBuf, kind: io::ErrorKind },
     ZoneFileTooLarge { path: PathBuf, max: usize },
@@ -89,10 +98,12 @@ pub struct CliController {
     get_balance: GetBalanceUsecase,
     send_bitcoin: SendBitcoinUsecase,
     mint_token: MintTokenUsecase,
+    list_tokens: ListTokensUsecase,
     publish_dns: PublishDnsUsecase,
 }
 
 impl CliController {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         create_wallet: CreateWalletUsecase,
         import_wallet: ImportWalletUsecase,
@@ -100,6 +111,7 @@ impl CliController {
         get_balance: GetBalanceUsecase,
         send_bitcoin: SendBitcoinUsecase,
         mint_token: MintTokenUsecase,
+        list_tokens: ListTokensUsecase,
         publish_dns: PublishDnsUsecase,
     ) -> Self {
         Self {
@@ -109,6 +121,7 @@ impl CliController {
             get_balance,
             send_bitcoin,
             mint_token,
+            list_tokens,
             publish_dns,
         }
     }
@@ -138,6 +151,7 @@ impl CliController {
                 amount_btc,
             } => self.send(&address, &amount_btc),
             WalletCommand::TokenMint { label } => self.mint_token(&label),
+            WalletCommand::TokenList => self.token_list(),
             WalletCommand::DnsPublish { label, zone_file } => {
                 self.dns_publish(&label, zone_file)
             }
@@ -183,6 +197,14 @@ impl CliController {
     fn mint_token(&self, label: &str) -> Result<String, CliControllerError> {
         let txid = self.mint_token.execute(label)?;
         Ok(txid.to_string())
+    }
+
+    fn token_list(&self) -> Result<String, CliControllerError> {
+        let tokens = self.list_tokens.execute()?;
+        let entries: Vec<TokenListEntryDto> =
+            tokens.into_iter().map(TokenListEntryDto::from).collect();
+        serde_json::to_string(&entries)
+            .map_err(|error| CliControllerError::Serialization(error.to_string()))
     }
 
     fn dns_publish(&self, label: &str, path: PathBuf) -> Result<String, CliControllerError> {
@@ -254,6 +276,12 @@ impl From<MintTokenUsecaseError> for CliControllerError {
     }
 }
 
+impl From<ListTokensUsecaseError> for CliControllerError {
+    fn from(error: ListTokensUsecaseError) -> Self {
+        Self::ListTokens(error)
+    }
+}
+
 impl From<PublishDnsUsecaseError> for CliControllerError {
     fn from(error: PublishDnsUsecaseError) -> Self {
         Self::PublishDns(error)
@@ -269,7 +297,9 @@ impl fmt::Display for CliControllerError {
             Self::GetBalance(error) => write!(formatter, "{error}"),
             Self::SendBitcoin(error) => write!(formatter, "{error}"),
             Self::MintToken(error) => write!(formatter, "{error}"),
+            Self::ListTokens(error) => write!(formatter, "{error}"),
             Self::PublishDns(error) => write!(formatter, "{error}"),
+            Self::Serialization(error) => write!(formatter, "failed to serialize JSON output: {error}"),
             Self::ReadingStdin(kind) => write!(formatter, "could not read stdin: {kind}"),
             Self::ReadingZoneFile { path, kind } => write!(
                 formatter,
@@ -291,6 +321,44 @@ impl fmt::Display for CliControllerError {
 }
 
 impl std::error::Error for CliControllerError {}
+
+#[derive(Serialize)]
+struct TokenListEntryDto {
+    label: Option<String>,
+    label_hex: String,
+    outpoint: String,
+    status: &'static str,
+    block_height: Option<u32>,
+    confirmations: u32,
+    nostr_pubkey: Option<String>,
+}
+
+impl From<OwnedNameToken> for TokenListEntryDto {
+    fn from(token: OwnedNameToken) -> Self {
+        let bytes = token.label.as_bytes();
+        let label = std::str::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let label_hex = bytes.to_lower_hex_string();
+        let (status, block_height, confirmations) = match token.status {
+            ActiveTokenStatus::Pending => ("pending", None, 0),
+            ActiveTokenStatus::Confirmed {
+                block_height,
+                confirmations,
+            } => ("confirmed", Some(block_height), confirmations),
+        };
+        Self {
+            label,
+            label_hex,
+            outpoint: token.outpoint.to_string(),
+            status,
+            block_height,
+            confirmations,
+            nostr_pubkey: token.nostr_pubkey.map(|pk| pk.to_hex()),
+        }
+    }
+}
 
 #[cfg(test)]
 mod test_cli_controller {
@@ -372,6 +440,12 @@ mod test_cli_controller {
                 Arc::clone(&blockchain),
                 Arc::clone(&sync_service),
             ),
+            ListTokensUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&sync_service),
+            ),
             PublishDnsUsecase::new(network, repository, blockchain, sync_service, nostr_relay),
         )
     }
@@ -433,6 +507,10 @@ mod test_cli_controller {
                 label: "alice".into(),
             })
         );
+        assert_eq!(
+            parse(&["wallet", "token-list"]).unwrap(),
+            wallet_command(WalletCommand::TokenList)
+        );
     }
 
     #[test]
@@ -442,8 +520,13 @@ mod test_cli_controller {
         assert!(parse(&["wallet", "send", REGTEST_EXTERNAL_0, "0.25", "--yes"]).is_err());
         assert!(parse(&["wallet", "send", REGTEST_EXTERNAL_0, "0.25", "--fee-rate", "2"]).is_err());
         assert!(parse(&["wallet", "token", "mint", "alice"]).is_err());
+        assert!(parse(&["wallet", "token", "list"]).is_err());
         assert!(parse(&["wallet", "token-mint", "alice", "--yes"]).is_err());
         assert!(parse(&["wallet", "token-mint", "alice", "--fee-rate", "2"]).is_err());
+        assert!(parse(&["wallet", "token-list", "--json"]).is_err());
+        assert!(parse(&["wallet", "token-list", "--all"]).is_err());
+        assert!(parse(&["wallet", "token-list", "--offline"]).is_err());
+        assert!(parse(&["wallet", "token-list", "extra"]).is_err());
         assert!(parse(&["nonsense"]).is_err());
     }
 
@@ -901,5 +984,227 @@ mod test_cli_controller {
         assert!(output.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_eq!(relay.published_events().len(), 1);
         assert_eq!(relay.published_events()[0].id.to_hex(), output);
+    }
+
+    #[test]
+    fn token_list_returns_empty_json_array_and_propagates_missing_or_mismatched_wallet() {
+        let missing_repo = in_memory_repository();
+        let ctrl_missing = controller(missing_repo);
+        assert!(matches!(
+            run(&ctrl_missing, wallet_command(WalletCommand::TokenList), ""),
+            Err(CliControllerError::ListTokens(
+                ListTokensUsecaseError::WalletNotFound
+            ))
+        ));
+
+        let repo = in_memory_repository();
+        let ctrl_regtest = controller(Arc::clone(&repo));
+        run(&ctrl_regtest, wallet_command(WalletCommand::Create), "").unwrap();
+        assert_eq!(
+            run(&ctrl_regtest, wallet_command(WalletCommand::TokenList), "").unwrap(),
+            "[]"
+        );
+
+        let ctrl_mainnet = controller_for(
+            Network::Bitcoin,
+            repo,
+            Arc::new(FakeBlockchain::new()),
+        );
+        assert!(matches!(
+            run(&ctrl_mainnet, wallet_command(WalletCommand::TokenList), ""),
+            Err(CliControllerError::ListTokens(
+                ListTokensUsecaseError::NetworkMismatch { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn token_list_serializes_mixed_tokens_as_single_line_seven_key_json() {
+        use crate::domain::key_derivation_policy::KeyDerivationPolicy;
+        use bitcoin::bip32::Xpriv;
+        use bitcoin::secp256k1::Secp256k1;
+        use bitcoin::CompressedPublicKey;
+        use dns_nostr_token::dns_nostr_token::DnsNostrToken;
+        use dns_nostr_token::label::Label as DnsLabel;
+        use name_token::inscription::{Inscription, InscriptionSection};
+        use name_token::label::Label as NameLabel;
+        use name_token::script_push::ScriptPush;
+
+        let repo = in_memory_repository();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let ctrl = controller_for(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+        );
+        let words: Vec<String> = MNEMONIC.split_whitespace().map(String::from).collect();
+        run(&ctrl, wallet_command(WalletCommand::Import { mnemonic: words }), "").unwrap();
+
+        let mnemonic = bip39::Mnemonic::parse(MNEMONIC).unwrap();
+        let master = Xpriv::new_master(Network::Regtest, &mnemonic.to_seed("")).unwrap();
+        let secp = Secp256k1::new();
+        let p2pkh = |idx: u32| -> ScriptBuf {
+            let key = KeyDerivationPolicy::name_token_utxo_key(&master, idx).unwrap();
+            let pk = CompressedPublicKey(key.to_priv().public_key(&secp).inner);
+            ScriptBuf::new_p2pkh(&pk.pubkey_hash())
+        };
+
+        let alice_label = DnsLabel::new("alice").unwrap();
+        let alice_pk = KeyDerivationPolicy::nostr_key(&master, &alice_label)
+            .unwrap()
+            .public_key();
+        let s_alice = DnsNostrToken::new(alice_label, alice_pk)
+            .to_script_pubkey(&p2pkh(0))
+            .unwrap();
+        let s_name_only = Inscription {
+            label: NameLabel::try_new(b"nameonly".to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(1))
+        .unwrap();
+        let s_non_dns = Inscription {
+            label: NameLabel::try_new(b"UPPER".to_vec()).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from_bytes(b"dns-nostr".to_vec()).unwrap(),
+                vec![ScriptPush::try_from_bytes(alice_pk.to_bytes().to_vec()).unwrap()],
+            )],
+        }
+        .to_script_pubkey(&p2pkh(2))
+        .unwrap();
+        let s_non_utf8 = Inscription {
+            label: NameLabel::try_new(vec![0xFF, 0xFE]).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(3))
+        .unwrap();
+        let s_ctrl_nl = Inscription {
+            label: NameLabel::try_new(b"bad\nlabel".to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(4))
+        .unwrap();
+        let s_ctrl_esc = Inscription {
+            label: NameLabel::try_new(b"esc\x1b[31m".to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(5))
+        .unwrap();
+        let s_ctrl_c1 = Inscription {
+            label: NameLabel::try_new("c1\u{0085}x".as_bytes().to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(6))
+        .unwrap();
+        let s_empty = Inscription {
+            label: NameLabel::try_new(vec![]).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(7))
+        .unwrap();
+        let s_hex_prefix = Inscription {
+            label: NameLabel::try_new(b"0xdeadbeef".to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&p2pkh(8))
+        .unwrap();
+
+        let tx_confirmed = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([9; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: [
+                s_alice,
+                s_name_only,
+                s_non_dns,
+                s_non_utf8,
+                s_ctrl_nl,
+                s_ctrl_esc,
+                s_ctrl_c1,
+                s_empty,
+                s_hex_prefix,
+            ]
+            .into_iter()
+            .map(|script_pubkey| TxOut {
+                value: script_pubkey.minimal_non_dust(),
+                script_pubkey,
+            })
+            .collect(),
+        };
+
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_001,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 1,
+                },
+                txdata: vec![tx_confirmed.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let json_line = run(&ctrl, wallet_command(WalletCommand::TokenList), "").unwrap();
+        assert!(!json_line.contains('\n'));
+        assert!(!json_line.contains('\r'));
+
+        let parsed: serde_json::Value = serde_json::from_str(&json_line).unwrap();
+        let items = parsed.as_array().unwrap();
+        assert_eq!(items.len(), 9);
+        for item in items {
+            let obj = item.as_object().unwrap();
+            assert_eq!(obj.len(), 7);
+            assert!(!obj.contains_key("derivation_index"));
+            for key in [
+                "label",
+                "label_hex",
+                "outpoint",
+                "status",
+                "block_height",
+                "confirmations",
+                "nostr_pubkey",
+            ] {
+                assert!(obj.contains_key(key), "missing key {key}");
+            }
+        }
+
+        assert_eq!(items[0]["label"], "alice");
+        assert_eq!(items[0]["label_hex"], "616c696365");
+        assert_eq!(items[0]["status"], "confirmed");
+        assert_eq!(items[0]["block_height"], 1);
+        assert_eq!(items[0]["confirmations"], 1);
+        assert_eq!(items[0]["nostr_pubkey"], alice_pk.to_hex());
+
+        assert_eq!(items[1]["label"], "nameonly");
+        assert_eq!(items[1]["nostr_pubkey"], serde_json::Value::Null);
+
+        assert_eq!(items[2]["label"], "UPPER");
+        assert_eq!(items[2]["nostr_pubkey"], serde_json::Value::Null);
+
+        assert_eq!(items[3]["label"], serde_json::Value::Null);
+        assert_eq!(items[3]["label_hex"], "fffe");
+
+        assert_eq!(items[4]["label"], serde_json::Value::Null);
+        assert_eq!(items[5]["label"], serde_json::Value::Null);
+        assert_eq!(items[6]["label"], serde_json::Value::Null);
+
+        assert_eq!(items[7]["label"], "");
+        assert_eq!(items[7]["label_hex"], "");
+
+        assert_eq!(items[8]["label"], "0xdeadbeef");
+        assert_eq!(items[8]["label_hex"], "30786465616462656566");
     }
 }

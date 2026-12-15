@@ -8,6 +8,7 @@ use dns_nostr_wallet::application::create_wallet_usecase::CreateWalletUsecase;
 use dns_nostr_wallet::application::get_balance_usecase::GetBalanceUsecase;
 use dns_nostr_wallet::application::get_receive_address_usecase::GetReceiveAddressUsecase;
 use dns_nostr_wallet::application::import_wallet_usecase::ImportWalletUsecase;
+use dns_nostr_wallet::application::list_tokens_usecase::ListTokensUsecase;
 use dns_nostr_wallet::application::mint_token_usecase::MintTokenUsecase;
 use dns_nostr_wallet::application::publish_dns_usecase::PublishDnsUsecase;
 use dns_nostr_wallet::application::send_bitcoin_usecase::SendBitcoinUsecase;
@@ -68,6 +69,12 @@ fn main() -> ExitCode {
             Arc::clone(&sync_service),
         ),
         MintTokenUsecase::new(
+            config.network,
+            Arc::clone(&repository),
+            Arc::clone(&blockchain),
+            Arc::clone(&sync_service),
+        ),
+        ListTokensUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),

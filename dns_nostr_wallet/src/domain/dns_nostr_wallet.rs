@@ -1,5 +1,5 @@
-use crate::domain::dns_nostr_token_output::{
-    DnsNostrTokenOutput, StagedTokenChanges, TokenOutputStatus,
+use crate::domain::name_token_output::{
+    ActiveTokenStatus, NameTokenOutput, OwnedNameToken, StagedTokenChanges, TokenOutputStatus,
 };
 use crate::domain::key_derivation_policy::{KeyDerivationError, KeyDerivationPolicy};
 use crate::domain::zone_file::ZoneFile;
@@ -16,6 +16,7 @@ use bitcoin::{
 use dns_nostr_token::dns_nostr_token::DnsNostrToken;
 use dns_nostr_token::label::Label;
 use dns_nostr_token::{InscriptionScriptError, MintTransactionError};
+use name_token::inscription::Inscription;
 use nostr_sdk::{EventBuilder, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -38,6 +39,7 @@ pub enum WalletError {
     InscriptionScript(InscriptionScriptError),
     MintLayout(MintTransactionError),
     TokenNotFound(Label),
+    TokenMissingDnsNostrSection(Label),
     TokenPendingConfirmation(Label),
     TokenSpent(Label),
     TokenEvicted(Label),
@@ -92,7 +94,7 @@ impl fmt::Display for WalletError {
                 write!(formatter, "failed to finalize transaction: {error}")
             }
             Self::LabelAlreadyMinted(label) => {
-                write!(formatter, "label `{label}` is already minted in this wallet")
+                write!(formatter, "wallet already holds an active token UTXO for label `{label}`")
             }
             Self::KeyDerivation(error) => write!(formatter, "key derivation error: {error}"),
             Self::InscriptionScript(error) => {
@@ -103,6 +105,12 @@ impl fmt::Display for WalletError {
             }
             Self::TokenNotFound(label) => {
                 write!(formatter, "no token found in this wallet for label `{label}`")
+            }
+            Self::TokenMissingDnsNostrSection(label) => {
+                write!(
+                    formatter,
+                    "active token for label `{label}` does not contain a valid `dns-nostr` section"
+                )
             }
             Self::TokenPendingConfirmation(label) => write!(
                 formatter,
@@ -133,7 +141,7 @@ impl std::error::Error for WalletError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMint {
     pub transaction: Transaction,
-    pub token_output: DnsNostrTokenOutput,
+    pub token_output: NameTokenOutput,
 }
 
 /// Lazy in-memory gap-limit lookahead index for wallet Token UTXO `P2PKH` scripts.
@@ -210,7 +218,7 @@ impl fmt::Debug for TokenScriptLookahead {
 pub struct DnsNostrWallet {
     bdk_wallet: bdk_wallet::Wallet,
     master_key: Xpriv,
-    token_outputs: Vec<DnsNostrTokenOutput>,
+    token_outputs: Vec<NameTokenOutput>,
     next_token_derivation_index: u32,
     staged_token_changes: StagedTokenChanges,
     token_script_lookahead: Option<TokenScriptLookahead>,
@@ -247,7 +255,7 @@ impl DnsNostrWallet {
     pub fn from_loaded(
         bdk_wallet: bdk_wallet::Wallet,
         master_key: Xpriv,
-        token_outputs: Vec<DnsNostrTokenOutput>,
+        token_outputs: Vec<NameTokenOutput>,
         next_token_derivation_index: u32,
     ) -> Self {
         let clamped_next_index = token_outputs
@@ -283,8 +291,60 @@ impl DnsNostrWallet {
     }
 
     /// Returns all persisted and newly staged Token UTXOs tracked by this wallet.
-    pub fn token_outputs(&self) -> &[DnsNostrTokenOutput] {
+    pub fn token_outputs(&self) -> &[NameTokenOutput] {
         &self.token_outputs
+    }
+
+    /// Returns all active (`Pending` and `Confirmed`) owned Name-Tokens sorted deterministically
+    /// by `(derivation_index, outpoint.txid.to_string(), outpoint.vout)`.
+    pub fn active_tokens(&self) -> Vec<OwnedNameToken> {
+        let tip_height = self.bdk_wallet.latest_checkpoint().height();
+        let mut entries: Vec<(u32, String, u32, OwnedNameToken)> = self
+            .token_outputs
+            .iter()
+            .filter(|output| output.is_unspent_active())
+            .filter_map(|output| {
+                let inscription = output.inscription()?;
+                let nostr_pubkey = DnsNostrToken::try_from_inscription(&inscription)
+                    .ok()
+                    .map(|token| token.nostr_pubkey);
+                let status = match output.status {
+                    TokenOutputStatus::Pending => ActiveTokenStatus::Pending,
+                    TokenOutputStatus::Confirmed { block_id, .. } => {
+                        let confirmations = tip_height
+                            .checked_sub(block_id.height)
+                            .map_or(0, |delta| delta.saturating_add(1));
+                        ActiveTokenStatus::Confirmed {
+                            block_height: block_id.height,
+                            confirmations,
+                        }
+                    }
+                    TokenOutputStatus::Spent { .. } | TokenOutputStatus::Evicted { .. } => {
+                        return None;
+                    }
+                };
+                Some((
+                    output.derivation_index,
+                    output.outpoint.txid.to_string(),
+                    output.outpoint.vout,
+                    OwnedNameToken {
+                        label: inscription.label,
+                        outpoint: output.outpoint,
+                        status,
+                        nostr_pubkey,
+                    },
+                ))
+            })
+            .collect();
+
+        entries.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+
+        entries.into_iter().map(|(_, _, _, token)| token).collect()
     }
 
     /// Returns the next monotonic derivation index on chain `m/44'/coin'/0'/0x6E616D65/i`.
@@ -304,19 +364,21 @@ impl DnsNostrWallet {
         let expected_pubkey = nostr_keys.public_key();
 
         let mut has_confirmed_foreign = false;
+        let mut has_active_missing_dns_nostr = false;
         let mut has_pending = false;
         let mut has_spent = false;
         let mut has_evicted = false;
 
         for output in &self.token_outputs {
-            let Some(token) = output.dns_nostr_token() else {
+            let Some(inscription) = output.inscription() else {
                 continue;
             };
-            if token.label != *label {
+            if inscription.label.as_bytes() != label.as_bytes() {
                 continue;
             }
-            match output.status {
-                TokenOutputStatus::Confirmed { .. } => {
+            let dns_nostr = DnsNostrToken::try_from_inscription(&inscription).ok();
+            match (&output.status, dns_nostr) {
+                (TokenOutputStatus::Confirmed { .. }, Some(token)) => {
                     if token.nostr_pubkey == expected_pubkey {
                         return EventBuilder::text_note(zone_file.as_str())
                             .sign_with_keys(&nostr_keys)
@@ -324,9 +386,12 @@ impl DnsNostrWallet {
                     }
                     has_confirmed_foreign = true;
                 }
-                TokenOutputStatus::Pending => has_pending = true,
-                TokenOutputStatus::Spent { .. } => has_spent = true,
-                TokenOutputStatus::Evicted { .. } => has_evicted = true,
+                (TokenOutputStatus::Confirmed { .. } | TokenOutputStatus::Pending, None) => {
+                    has_active_missing_dns_nostr = true;
+                }
+                (TokenOutputStatus::Pending, Some(_)) => has_pending = true,
+                (TokenOutputStatus::Spent { .. }, _) => has_spent = true,
+                (TokenOutputStatus::Evicted { .. }, _) => has_evicted = true,
             }
         }
 
@@ -335,6 +400,9 @@ impl DnsNostrWallet {
                 label: label.clone(),
                 expected: expected_pubkey,
             });
+        }
+        if has_active_missing_dns_nostr {
+            return Err(WalletError::TokenMissingDnsNostrSection(label.clone()));
         }
         if has_pending {
             return Err(WalletError::TokenPendingConfirmation(label.clone()));
@@ -355,8 +423,8 @@ impl DnsNostrWallet {
             .filter(|output| output.is_unspent_active())
             .any(|output| {
                 output
-                    .dns_nostr_token()
-                    .is_some_and(|token| &token.label == label)
+                    .inscription()
+                    .is_some_and(|inscription| inscription.label.as_bytes() == label.as_bytes())
             })
     }
 
@@ -531,7 +599,7 @@ impl DnsNostrWallet {
                     };
 
                     let Some((_, locking_script)) =
-                        DnsNostrToken::try_from_txout_with_locking_script(txout)
+                        Inscription::from_txout_with_locking_script(txout)
                     else {
                         continue;
                     };
@@ -587,10 +655,10 @@ impl DnsNostrWallet {
                 TokenOutputStatus::Confirmed {
                     block_id: existing_id,
                     blockindex: existing_idx,
-                } if existing_id == block_id && existing_idx == blockindex => return,
+                } if existing_id == block_id && existing_idx == blockindex => {}
                 TokenOutputStatus::Spent {
                     confirmed_block_id, ..
-                } if confirmed_block_id == block_id => return,
+                } if confirmed_block_id == block_id => {}
                 _ => {
                     existing.status = TokenOutputStatus::Confirmed {
                         block_id,
@@ -600,7 +668,7 @@ impl DnsNostrWallet {
                 }
             }
         } else {
-            let output = DnsNostrTokenOutput {
+            let output = NameTokenOutput {
                 outpoint,
                 txout: txout.clone(),
                 derivation_index,
@@ -618,7 +686,7 @@ impl DnsNostrWallet {
         if !self
             .token_outputs
             .iter()
-            .any(DnsNostrTokenOutput::is_confirmed_unspent)
+            .any(NameTokenOutput::is_confirmed_unspent)
         {
             return;
         }
@@ -724,7 +792,7 @@ impl DnsNostrWallet {
 
         Ok(PreparedMint {
             transaction,
-            token_output: DnsNostrTokenOutput {
+            token_output: NameTokenOutput {
                 outpoint,
                 txout,
                 derivation_index,
@@ -1062,7 +1130,7 @@ mod test_dns_nostr_wallet {
             .unwrap()
             .expect("wallet should load from changeset");
         let master_key = Xpriv::new_master(Network::Bitcoin, &mnemonic.to_seed("")).unwrap();
-        let existing_token = DnsNostrTokenOutput {
+        let existing_token = NameTokenOutput {
             outpoint: OutPoint {
                 txid: Txid::from_byte_array([1; 32]),
                 vout: 0,
@@ -1934,7 +2002,7 @@ mod test_dns_nostr_wallet {
 
         // 2. Evicted
         let tx_evicted = make_token_tx(Network::Regtest, "alice", alice_pubkey, 0, 1);
-        wallet.token_outputs.push(DnsNostrTokenOutput {
+        wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
                 txid: tx_evicted.compute_txid(),
                 vout: 0,
@@ -1950,7 +2018,7 @@ mod test_dns_nostr_wallet {
 
         // 3. Spent > Evicted
         let tx_spent = make_token_tx(Network::Regtest, "alice", alice_pubkey, 1, 2);
-        wallet.token_outputs.push(DnsNostrTokenOutput {
+        wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
                 txid: tx_spent.compute_txid(),
                 vout: 0,
@@ -1970,7 +2038,7 @@ mod test_dns_nostr_wallet {
 
         // 4. Pending > Spent
         let tx_pending = make_token_tx(Network::Regtest, "alice", alice_pubkey, 2, 3);
-        wallet.token_outputs.push(DnsNostrTokenOutput {
+        wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
                 txid: tx_pending.compute_txid(),
                 vout: 0,
@@ -1984,9 +2052,35 @@ mod test_dns_nostr_wallet {
             WalletError::TokenPendingConfirmation(alice.clone())
         );
 
-        // 5. Confirmed mismatch > Pending
+        // 5. Active missing dns-nostr section > Pending valid DNS-Nostr
+        let name_only_inscription = Inscription {
+            label: name_token::label::Label::try_new(b"alice".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let locking_script = expected_p2pkh_for_index(Network::Regtest, 4);
+        let name_only_script = name_only_inscription
+            .to_script_pubkey(&locking_script)
+            .unwrap();
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0xAA; 32]),
+                vout: 0,
+            },
+            txout: TxOut {
+                value: name_only_script.minimal_non_dust(),
+                script_pubkey: name_only_script,
+            },
+            derivation_index: 4,
+            status: TokenOutputStatus::Pending,
+        });
+        assert_eq!(
+            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            WalletError::TokenMissingDnsNostrSection(alice.clone())
+        );
+
+        // 6. Confirmed mismatch > Active missing dns-nostr section
         let tx_foreign = make_token_tx(Network::Regtest, "alice", foreign_pubkey, 3, 4);
-        wallet.token_outputs.push(DnsNostrTokenOutput {
+        wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
                 txid: tx_foreign.compute_txid(),
                 vout: 0,
@@ -2001,9 +2095,444 @@ mod test_dns_nostr_wallet {
         assert_eq!(
             wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
             WalletError::TokenPubkeyMismatch {
-                label: alice,
+                label: alice.clone(),
                 expected: alice_pubkey,
             }
         );
+
+        // 7. Confirmed matching > Confirmed mismatch & missing dns-nostr section
+        let tx_matching = make_token_tx(Network::Regtest, "alice", alice_pubkey, 5, 6);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: tx_matching.compute_txid(),
+                vout: 0,
+            },
+            txout: tx_matching.output[0].clone(),
+            derivation_index: 5,
+            status: TokenOutputStatus::Confirmed {
+                block_id: genesis,
+                blockindex: 0,
+            },
+        });
+        assert!(wallet.sign_dns_zone_event(&alice, &zone).is_ok());
+    }
+
+    fn make_generic_token_tx(
+        network: Network,
+        inscription: &Inscription,
+        derivation_index: u32,
+        prev_tag: u8,
+    ) -> Transaction {
+        let locking_script = expected_p2pkh_for_index(network, derivation_index);
+        let script_pubkey = inscription.to_script_pubkey(&locking_script).unwrap();
+        Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([prev_tag; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: script_pubkey.minimal_non_dust(),
+                script_pubkey,
+            }],
+        }
+    }
+
+    #[test]
+    fn discovers_generic_name_only_non_dns_non_utf8_empty_and_multi_section_inscriptions() {
+        use name_token::inscription::InscriptionSection;
+        use name_token::label::Label as NameLabel;
+        use name_token::script_push::ScriptPush;
+
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let genesis_id = wallet.latest_checkpoint().block_id();
+
+        let name_only = Inscription {
+            label: NameLabel::try_new(b"nameonly".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let non_dns_with_dns_nostr = Inscription {
+            label: NameLabel::try_new(b"UPPER".to_vec()).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from_bytes(b"dns-nostr".to_vec()).unwrap(),
+                vec![ScriptPush::try_from_bytes(
+                    PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap().to_bytes().to_vec(),
+                )
+                .unwrap()],
+            )],
+        };
+        let non_utf8 = Inscription {
+            label: NameLabel::try_new(vec![0xFF, 0xFE]).unwrap(),
+            sections: vec![],
+        };
+        let empty_label = Inscription {
+            label: NameLabel::try_new(vec![]).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from_bytes(b"custom".to_vec()).unwrap(),
+                vec![ScriptPush::try_from_bytes(b"v1".to_vec()).unwrap()],
+            )],
+        };
+
+        // Forged script: valid inscription followed by OP_RETURN <25-byte P2PKH>
+        let forged_inscription = Inscription {
+            label: NameLabel::try_new(b"forged".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let mut forged_bytes = forged_inscription
+            .to_script_pubkey(&ScriptBuf::new())
+            .unwrap()
+            .into_bytes();
+        forged_bytes.push(bitcoin::opcodes::all::OP_RETURN.to_u8());
+        forged_bytes.extend_from_slice(expected_p2pkh_for_index(Network::Regtest, 4).as_bytes());
+        let forged_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ScriptBuf::from_bytes(forged_bytes),
+            }],
+        };
+
+        let block = make_block(
+            genesis_id.hash,
+            1,
+            vec![
+                make_generic_token_tx(Network::Regtest, &name_only, 0, 1),
+                make_generic_token_tx(Network::Regtest, &non_dns_with_dns_nostr, 1, 2),
+                make_generic_token_tx(Network::Regtest, &non_utf8, 2, 3),
+                make_generic_token_tx(Network::Regtest, &empty_label, 3, 4),
+                forged_tx,
+            ],
+        );
+        wallet
+            .apply_block_connected_to(&block, 1, genesis_id)
+            .unwrap();
+
+        let active = wallet.active_tokens();
+        assert_eq!(active.len(), 4);
+        assert_eq!(active[0].label.as_bytes(), b"nameonly");
+        assert_eq!(active[0].nostr_pubkey, None);
+        assert_eq!(active[1].label.as_bytes(), b"UPPER");
+        assert_eq!(active[1].nostr_pubkey, None);
+        assert_eq!(active[2].label.as_bytes(), &[0xFF, 0xFE]);
+        assert_eq!(active[2].nostr_pubkey, None);
+        assert_eq!(active[3].label.as_bytes(), b"");
+        assert_eq!(active[3].nostr_pubkey, None);
+    }
+
+    #[test]
+    fn active_tokens_projects_pending_confirmed_confirmations_nostr_pubkey_and_reorg_restoration() {
+        use name_token::inscription::InscriptionSection;
+        use name_token::label::Label as NameLabel;
+        use name_token::script_push::ScriptPush;
+
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let genesis_id = wallet.latest_checkpoint().block_id();
+        let alice_pubkey = PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap();
+
+        let tx_confirmed = make_token_tx(Network::Regtest, "alice", alice_pubkey, 0, 1);
+        let block_1 = make_block(genesis_id.hash, 1, vec![tx_confirmed.clone()]);
+        let block_1_id = BlockId {
+            height: 1,
+            hash: block_1.block_hash(),
+        };
+        wallet
+            .apply_block_connected_to(&block_1, 1, genesis_id)
+            .unwrap();
+
+        // Advance tip to height 2
+        let block_2 = make_block(block_1_id.hash, 2, vec![]);
+        let block_2_id = BlockId {
+            height: 2,
+            hash: block_2.block_hash(),
+        };
+        wallet
+            .apply_block_connected_to(&block_2, 2, block_1_id)
+            .unwrap();
+
+        // Add pending name-only token and non-DNS token with dns-nostr section
+        let pending_ins = Inscription {
+            label: NameLabel::try_new(b"pending-name".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let pending_tx = make_generic_token_tx(Network::Regtest, &pending_ins, 1, 2);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: pending_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: pending_tx.output[0].clone(),
+            derivation_index: 1,
+            status: TokenOutputStatus::Pending,
+        });
+
+        let non_dns_ins = Inscription {
+            label: NameLabel::try_new(b"Bad_Label".to_vec()).unwrap(),
+            sections: vec![InscriptionSection::new(
+                ScriptPush::try_from_bytes(b"dns-nostr".to_vec()).unwrap(),
+                vec![ScriptPush::try_from_bytes(alice_pubkey.to_bytes().to_vec()).unwrap()],
+            )],
+        };
+        let non_dns_tx = make_generic_token_tx(Network::Regtest, &non_dns_ins, 2, 3);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: non_dns_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: non_dns_tx.output[0].clone(),
+            derivation_index: 2,
+            status: TokenOutputStatus::Confirmed {
+                block_id: block_2_id,
+                blockindex: 0,
+            },
+        });
+
+        // Future block height > tip_height should clamp confirmations to 0
+        let future_ins = Inscription {
+            label: NameLabel::try_new(b"future".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let future_tx = make_generic_token_tx(Network::Regtest, &future_ins, 3, 4);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: future_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: future_tx.output[0].clone(),
+            derivation_index: 3,
+            status: TokenOutputStatus::Confirmed {
+                block_id: BlockId {
+                    height: 99,
+                    hash: BlockHash::from_byte_array([0x99; 32]),
+                },
+                blockindex: 0,
+            },
+        });
+
+        // Evicted token must be omitted
+        let evicted_tx = make_token_tx(Network::Regtest, "evicted", alice_pubkey, 4, 5);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: evicted_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: evicted_tx.output[0].clone(),
+            derivation_index: 4,
+            status: TokenOutputStatus::Evicted { evicted_at: 100 },
+        });
+
+        let active = wallet.active_tokens();
+        assert_eq!(active.len(), 4);
+        assert_eq!(
+            active[0].status,
+            ActiveTokenStatus::Confirmed {
+                block_height: 1,
+                confirmations: 2,
+            }
+        );
+        assert_eq!(active[0].nostr_pubkey, Some(alice_pubkey));
+
+        assert_eq!(active[1].status, ActiveTokenStatus::Pending);
+        assert_eq!(active[1].nostr_pubkey, None);
+
+        assert_eq!(
+            active[2].status,
+            ActiveTokenStatus::Confirmed {
+                block_height: 2,
+                confirmations: 1,
+            }
+        );
+        assert_eq!(active[2].nostr_pubkey, None);
+
+        assert_eq!(
+            active[3].status,
+            ActiveTokenStatus::Confirmed {
+                block_height: 99,
+                confirmations: 0,
+            }
+        );
+
+        // Spend confirmed alice in block 3 -> omitted from active_tokens
+        let spend_tx = make_spend_tx(OutPoint {
+            txid: tx_confirmed.compute_txid(),
+            vout: 0,
+        });
+        let block_3 = make_block(block_2_id.hash, 3, vec![spend_tx]);
+        wallet
+            .apply_block_connected_to(&block_3, 3, block_2_id)
+            .unwrap();
+        assert!(wallet
+            .active_tokens()
+            .iter()
+            .all(|token| token.label.as_bytes() != b"alice"));
+
+        // Shallow reorg replacing block 3 with empty block restores alice
+        let reorg_block_3 = make_block(block_2_id.hash, 30, vec![]);
+        wallet
+            .apply_block_connected_to(&reorg_block_3, 3, block_2_id)
+            .unwrap();
+        let restored_alice = wallet
+            .active_tokens()
+            .into_iter()
+            .find(|token| token.label.as_bytes() == b"alice")
+            .expect("alice should be restored after shallow reorg");
+        assert_eq!(
+            restored_alice.status,
+            ActiveTokenStatus::Confirmed {
+                block_height: 1,
+                confirmations: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn active_tokens_sorts_by_derivation_index_display_txid_and_numeric_vout() {
+        use name_token::label::Label as NameLabel;
+
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let script_0 = expected_p2pkh_for_index(Network::Regtest, 0);
+        let script_1 = expected_p2pkh_for_index(Network::Regtest, 1);
+
+        let ins_a = Inscription {
+            label: NameLabel::try_new(b"vout10".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let ins_b = Inscription {
+            label: NameLabel::try_new(b"vout2".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let ins_c = Inscription {
+            label: NameLabel::try_new(b"txhigh".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let ins_d = Inscription {
+            label: NameLabel::try_new(b"idx1".to_vec()).unwrap(),
+            sections: vec![],
+        };
+
+        // Display-order txid strings:
+        // [0x01; 32] -> "0101...01" (smaller in display order, larger in little-endian? No, same byte repeated)
+        // Use distinct first and last bytes so display-order differs from little-endian OutPoint::cmp:
+        // tx_low_display:  bytes [0xFF, 0, ..., 0x01] -> display "0100...ff"
+        // tx_high_display: bytes [0x01, 0, ..., 0x02] -> display "0200...01"
+        let mut low_display_bytes = [0u8; 32];
+        low_display_bytes[0] = 0xFF;
+        low_display_bytes[31] = 0x01;
+        let tx_low_display = Txid::from_byte_array(low_display_bytes);
+
+        let mut high_display_bytes = [0u8; 32];
+        high_display_bytes[0] = 0x01;
+        high_display_bytes[31] = 0x02;
+        let tx_high_display = Txid::from_byte_array(high_display_bytes);
+        assert!(tx_low_display.to_string() < tx_high_display.to_string());
+
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: tx_low_display,
+                vout: 0,
+            },
+            txout: TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ins_d.to_script_pubkey(&script_1).unwrap(),
+            },
+            derivation_index: 1,
+            status: TokenOutputStatus::Pending,
+        });
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: tx_high_display,
+                vout: 0,
+            },
+            txout: TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ins_c.to_script_pubkey(&script_0).unwrap(),
+            },
+            derivation_index: 0,
+            status: TokenOutputStatus::Pending,
+        });
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: tx_low_display,
+                vout: 10,
+            },
+            txout: TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ins_a.to_script_pubkey(&script_0).unwrap(),
+            },
+            derivation_index: 0,
+            status: TokenOutputStatus::Pending,
+        });
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: tx_low_display,
+                vout: 2,
+            },
+            txout: TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ins_b.to_script_pubkey(&script_0).unwrap(),
+            },
+            derivation_index: 0,
+            status: TokenOutputStatus::Pending,
+        });
+
+        let active = wallet.active_tokens();
+        let labels: Vec<&[u8]> = active.iter().map(|token| token.label.as_bytes()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                b"vout2".as_slice(),
+                b"vout10".as_slice(),
+                b"txhigh".as_slice(),
+                b"idx1".as_slice(),
+            ]
+        );
+    }
+
+    #[test]
+    fn has_active_token_for_label_matches_raw_bytes_across_generic_tokens() {
+        use name_token::label::Label as NameLabel;
+
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let alice_dns = Label::new("alice").unwrap();
+        let bob_dns = Label::new("bob").unwrap();
+
+        let upper_alice = Inscription {
+            label: NameLabel::try_new(b"ALICE".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let upper_tx = make_generic_token_tx(Network::Regtest, &upper_alice, 0, 1);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: upper_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: upper_tx.output[0].clone(),
+            derivation_index: 0,
+            status: TokenOutputStatus::Pending,
+        });
+        assert!(!wallet.has_active_token_for_label(&alice_dns));
+
+        let lower_bob = Inscription {
+            label: NameLabel::try_new(b"bob".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let bob_tx = make_generic_token_tx(Network::Regtest, &lower_bob, 1, 2);
+        wallet.token_outputs.push(NameTokenOutput {
+            outpoint: OutPoint {
+                txid: bob_tx.compute_txid(),
+                vout: 0,
+            },
+            txout: bob_tx.output[0].clone(),
+            derivation_index: 1,
+            status: TokenOutputStatus::Pending,
+        });
+        assert!(wallet.has_active_token_for_label(&bob_dns));
     }
 }

@@ -5,10 +5,10 @@
 > `dns_nostr_wallet`, and `end_to_end` crates. The wallet supports BIP39 seed
 > creation/import (including historical Token UTXO discovery on `wallet import`),
 > BIP 84 Bitcoin Core RPC sync, receive addresses, balance checks, sending
-> Bitcoin, DNS-Nostr Token minting (`wallet token-mint <label>`), and publishing
-> DNS zone files to Nostr (`wallet dns-publish <label> --zone-file <path>`);
-> token update/transfer/revoke/listing commands are not built yet. All guidance
-> below applies to **what is built today**.
+> Bitcoin, DNS-Nostr Token minting (`wallet token-mint <label>`), listing owned
+> Name-Tokens (`wallet token-list`), and publishing DNS zone files to Nostr
+> (`wallet dns-publish <label> --zone-file <path>`); token update/transfer/revoke
+> commands are not built yet. All guidance below applies to **what is built today**.
 
 > **Agent orchestration rules** (workflow, core principles, behavioral guardrails)
 > are defined in [`.agents/rules/agent-orchestration.md`](.agents/rules/agent-orchestration.md)
@@ -52,16 +52,17 @@ DNS Client ──DNS──▶ dns_nostr_server ──RPC──▶ Bitcoin Node (
                                           dns_nostr_wallet
 
 dns_nostr_server ──▶ dns_nostr_token ──▶ name_token
-dns_nostr_wallet ──▶ dns_nostr_token
+dns_nostr_wallet ──▶ dns_nostr_token ──▶ name_token
+dns_nostr_wallet ──▶ name_token
 end_to_end       ──▶ dns_nostr_server, dns_nostr_token, name_token
 ```
 
 Dependencies point inward; `main.rs` in each binary crate is the composition
 root. The wallet supports Standard UTXO (BIP 84) sync, historical Token UTXO
 discovery and spend/reorg tracking, balance, send, DNS-Nostr Token minting
-(`wallet token-mint <label>`), and DNS zone publishing to Nostr
-(`wallet dns-publish <label> --zone-file <path>`); do not add token
-update/transfer/revoke/listing commands unless explicitly asked.
+(`wallet token-mint <label>`), owned Name-Token listing (`wallet token-list`),
+and DNS zone publishing to Nostr (`wallet dns-publish <label> --zone-file <path>`);
+do not add token update/transfer/revoke commands unless explicitly asked.
 
 ### Subdirectories & Contracts
 
@@ -135,7 +136,7 @@ just containers-up                              # start bitcoin-core (regtest) +
 just containers-down                            # stop containers (preserves Docker volumes)
 just containers-reset                           # stop containers, wipe Docker volumes, delete server SQLite DB, and clear .data/
 just serve                                      # run dns_nostr_server (UDP :1053 by default)
-just wallet create | import [WORDS...] | address | balance | send <address> <btc> | token-mint <label> | dns-publish <label> --zone-file <path> # run dns_nostr_wallet CLI
+just wallet create | import [WORDS...] | address | balance | send <address> <btc> | token-mint <label> | token-list | dns-publish <label> --zone-file <path> # run dns_nostr_wallet CLI
 just bitcoin-cli <args...>                      # pass-through to regtest bitcoin-cli inside bitcoin-core container
 just miner-address                              # print a regtest address from the local miner wallet
 just miner-balance                              # print the spendable BTC balance of the local miner wallet

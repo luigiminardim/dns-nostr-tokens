@@ -11,5 +11,8 @@ bdk_wallet = { version = "2.3", features = ["rusqlite"] }
 clap = { version = "4", features = ["derive"] }
 dns_nostr_token = { path = "../dns_nostr_token" }
 hickory-proto = { workspace = true, features = ["text-parsing"] }
+name_token = { path = "../name_token" }
 nostr-sdk = "0.41.0"
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

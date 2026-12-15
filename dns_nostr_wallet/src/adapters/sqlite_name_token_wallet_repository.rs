@@ -1,4 +1,4 @@
-use crate::domain::dns_nostr_token_output::{DnsNostrTokenOutput, TokenOutputStatus};
+use crate::domain::name_token_output::{NameTokenOutput, TokenOutputStatus};
 use crate::domain::dns_nostr_wallet::DnsNostrWallet;
 use crate::domain::key_derivation_policy::KeyDerivationPolicy;
 use crate::domain::name_token_wallet_repository::{
@@ -12,6 +12,7 @@ use bdk_wallet::{ChangeSet, KeychainKind};
 use bip39::Mnemonic;
 use bitcoin::bip32::Xpriv;
 use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, TxOut, Txid};
+use name_token::inscription::Inscription;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -25,7 +26,7 @@ enum Storage {
 /// SQLite-backed implementation of `NameTokenWalletRepository`.
 ///
 /// Supports lazy path-backed operation (`open`) and injected-connection testing (`new`, `in_memory`).
-/// Executes all writes across `dns_nostr_wallet`, `dns_nostr_token_outputs`, and BDK's `bdk_*`
+/// Executes all writes across `dns_nostr_wallet`, `name_token_outputs`, and BDK's `bdk_*`
 /// `ChangeSet` tables inside a single `rusqlite::Transaction`, and clears staged changes on
 /// `DnsNostrWallet` only after `Transaction::commit()` succeeds.
 pub struct SqliteNameTokenWalletRepository {
@@ -68,7 +69,7 @@ impl SqliteNameTokenWalletRepository {
             [],
         )?;
         tx.execute(
-            "CREATE TABLE IF NOT EXISTS dns_nostr_token_outputs (
+            "CREATE TABLE IF NOT EXISTS name_token_outputs (
                 txid CHAR(64) NOT NULL,
                 vout INTEGER NOT NULL CHECK (vout >= 0),
                 value_sat INTEGER NOT NULL CHECK (value_sat >= 0),
@@ -126,7 +127,7 @@ impl SqliteNameTokenWalletRepository {
 
     fn upsert_token_output(
         tx: &Transaction<'_>,
-        output: &DnsNostrTokenOutput,
+        output: &NameTokenOutput,
     ) -> Result<(), WalletRepositoryError> {
         let (
             block_height,
@@ -189,7 +190,7 @@ impl SqliteNameTokenWalletRepository {
         })?;
 
         tx.execute(
-            "INSERT INTO dns_nostr_token_outputs (
+            "INSERT INTO name_token_outputs (
                 txid,
                 vout,
                 value_sat,
@@ -229,7 +230,7 @@ impl SqliteNameTokenWalletRepository {
 
     fn select_token_outputs(
         tx: &Transaction<'_>,
-    ) -> Result<Vec<DnsNostrTokenOutput>, WalletRepositoryError> {
+    ) -> Result<Vec<NameTokenOutput>, WalletRepositoryError> {
         let mut statement = tx
             .prepare(
                 "SELECT
@@ -244,7 +245,7 @@ impl SqliteNameTokenWalletRepository {
                     spent_block_height,
                     spent_block_hash,
                     evicted_at
-                 FROM dns_nostr_token_outputs
+                 FROM name_token_outputs
                  ORDER BY rowid ASC",
             )
             .map_err(Self::map_read_error)?;
@@ -259,7 +260,7 @@ impl SqliteNameTokenWalletRepository {
 
     fn decode_token_output_row(
         row: &bdk_wallet::rusqlite::Row<'_>,
-    ) -> Result<DnsNostrTokenOutput, WalletRepositoryError> {
+    ) -> Result<NameTokenOutput, WalletRepositoryError> {
         let txid_str: String = row.get(0).map_err(Self::map_read_error)?;
         let raw_vout: i64 = row.get(1).map_err(Self::map_read_error)?;
         let raw_value_sat: i64 = row.get(2).map_err(Self::map_read_error)?;
@@ -358,12 +359,19 @@ impl SqliteNameTokenWalletRepository {
             }
         };
 
-        Ok(DnsNostrTokenOutput {
+        let txout = TxOut {
+            value: Amount::from_sat(value_sat),
+            script_pubkey: ScriptBuf::from_bytes(script_bytes),
+        };
+        if Inscription::from_txout(&txout).is_none() {
+            return Err(WalletRepositoryError::CorruptedState(format!(
+                "invalid token inscription script for token output `{txid}:{vout}`"
+            )));
+        }
+
+        Ok(NameTokenOutput {
             outpoint: OutPoint { txid, vout },
-            txout: TxOut {
-                value: Amount::from_sat(value_sat),
-                script_pubkey: ScriptBuf::from_bytes(script_bytes),
-            },
+            txout,
             derivation_index,
             status,
         })
@@ -1089,7 +1097,7 @@ mod test_sqlite_name_token_wallet_repository {
         if let Storage::Connection(ref mutex) = repo.storage {
             let conn = mutex.lock().unwrap();
             conn.execute(
-                "INSERT INTO dns_nostr_token_outputs (
+                "INSERT INTO name_token_outputs (
                     txid, vout, value_sat, script_pubkey, derivation_index
                 ) VALUES ('not-a-txid', 0, 720, X'00', 0)",
                 [],
@@ -1103,10 +1111,10 @@ mod test_sqlite_name_token_wallet_repository {
             WalletRepositoryError::CorruptedState(_)
         ));
 
-        // Dropping dns_nostr_token_outputs also maps to CorruptedState.
+        // Dropping name_token_outputs also maps to CorruptedState.
         if let Storage::Connection(ref mutex) = repo.storage {
             let conn = mutex.lock().unwrap();
-            conn.execute("DROP TABLE dns_nostr_token_outputs", [])
+            conn.execute("DROP TABLE name_token_outputs", [])
                 .unwrap();
         }
         assert!(matches!(
@@ -1210,6 +1218,13 @@ mod test_sqlite_name_token_wallet_repository {
         let txid = Txid::from_byte_array([0x55; 32]).to_string();
         let hash_a = BlockHash::from_byte_array([0x11; 32]).to_string();
         let hash_b = BlockHash::from_byte_array([0x22; 32]).to_string();
+        let valid_script = Inscription {
+            label: name_token::label::Label::try_new(b"alice".to_vec()).unwrap(),
+            sections: vec![],
+        }
+        .to_script_pubkey(&ScriptBuf::new())
+        .unwrap()
+        .into_bytes();
 
         for (spent_h, spent_hash) in [(1i64, hash_a.as_str()), (2i64, hash_b.as_str())] {
             let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
@@ -1219,10 +1234,10 @@ mod test_sqlite_name_token_wallet_repository {
 
             if let Storage::Connection(ref mutex) = repo.storage {
                 let conn = mutex.lock().unwrap();
-                conn.execute("DROP TABLE dns_nostr_token_outputs", [])
+                conn.execute("DROP TABLE name_token_outputs", [])
                     .unwrap();
                 conn.execute(
-                    "CREATE TABLE dns_nostr_token_outputs (
+                    "CREATE TABLE name_token_outputs (
                         txid CHAR(64) NOT NULL,
                         vout INTEGER NOT NULL,
                         value_sat INTEGER NOT NULL,
@@ -1239,10 +1254,10 @@ mod test_sqlite_name_token_wallet_repository {
                 )
                 .unwrap();
                 conn.execute(
-                    "INSERT INTO dns_nostr_token_outputs VALUES (
-                        ?1, 0, 720, X'00', 0, 2, ?2, 0, ?3, ?4, NULL
+                    "INSERT INTO name_token_outputs VALUES (
+                        ?1, 0, 720, ?2, 0, 2, ?3, 0, ?4, ?5, NULL
                     )",
-                    params![txid, hash_a, spent_h, spent_hash],
+                    params![txid, valid_script, hash_a, spent_h, spent_hash],
                 )
                 .unwrap();
             }
@@ -1263,10 +1278,10 @@ mod test_sqlite_name_token_wallet_repository {
             let mut conn = Connection::open(&db_path).unwrap();
             let tx = conn.transaction().unwrap();
             SqliteNameTokenWalletRepository::init_tables_raw(&tx).unwrap();
-            tx.execute("DROP TABLE dns_nostr_token_outputs", [])
+            tx.execute("DROP TABLE name_token_outputs", [])
                 .unwrap();
             tx.execute(
-                "CREATE TABLE dns_nostr_token_outputs (
+                "CREATE TABLE name_token_outputs (
                     txid CHAR(64) NOT NULL,
                     vout INTEGER NOT NULL,
                     value_sat INTEGER NOT NULL,
@@ -1341,13 +1356,129 @@ mod test_sqlite_name_token_wallet_repository {
         wallet.record_broadcasted_mint(prepared, 1_700_000_100);
         assert!(!wallet.staged_token_changes().is_empty());
 
-        // Drop dns_nostr_token_outputs to force save() to fail before commit.
+        // Drop name_token_outputs to force save() to fail before commit.
         if let Storage::Connection(ref mutex) = repo.storage {
             let conn = mutex.lock().unwrap();
-            conn.execute("DROP TABLE dns_nostr_token_outputs", [])
+            conn.execute("DROP TABLE name_token_outputs", [])
                 .unwrap();
         }
         assert!(repo.save(&mut wallet).is_err());
         assert!(!wallet.staged_token_changes().is_empty());
+    }
+
+    #[test]
+    fn round_trips_generic_name_only_and_non_utf8_token_outputs() {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = sample_mnemonic();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        let genesis = wallet.genesis_hash();
+        let locking_script = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x11; 20]));
+
+        let name_only = Inscription {
+            label: name_token::label::Label::try_new(b"nameonly".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let non_utf8 = Inscription {
+            label: name_token::label::Label::try_new(vec![0xFF, 0xFE]).unwrap(),
+            sections: vec![],
+        };
+        let script_1 = name_only.to_script_pubkey(&locking_script).unwrap();
+        let script_2 = non_utf8.to_script_pubkey(&locking_script).unwrap();
+
+        if let Storage::Connection(ref mutex) = repo.storage {
+            let conn = mutex.lock().unwrap();
+            conn.execute(
+                "INSERT INTO name_token_outputs (
+                    txid, vout, value_sat, script_pubkey, derivation_index,
+                    block_height, block_hash, blockindex, spent_block_height, spent_block_hash, evicted_at
+                ) VALUES (?1, 0, ?2, ?3, 0, NULL, NULL, NULL, NULL, NULL, NULL)",
+                params![
+                    Txid::from_byte_array([0x10; 32]).to_string(),
+                    i64::try_from(script_1.minimal_non_dust().to_sat()).unwrap(),
+                    script_1.as_bytes(),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO name_token_outputs (
+                    txid, vout, value_sat, script_pubkey, derivation_index,
+                    block_height, block_hash, blockindex, spent_block_height, spent_block_hash, evicted_at
+                ) VALUES (?1, 1, ?2, ?3, 1, 0, ?4, 0, NULL, NULL, NULL)",
+                params![
+                    Txid::from_byte_array([0x20; 32]).to_string(),
+                    i64::try_from(script_2.minimal_non_dust().to_sat()).unwrap(),
+                    script_2.as_bytes(),
+                    genesis.to_string(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let reloaded = repo.load().unwrap().unwrap();
+        let active = reloaded.active_tokens();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].label.as_bytes(), b"nameonly");
+        assert_eq!(active[0].nostr_pubkey, None);
+        assert_eq!(active[1].label.as_bytes(), &[0xFF, 0xFE]);
+        assert_eq!(active[1].nostr_pubkey, None);
+    }
+
+    #[test]
+    fn rejects_corrupted_non_inscription_script_pubkey_with_corrupted_state() {
+        let repo = SqliteNameTokenWalletRepository::in_memory().unwrap();
+        let mnemonic = sample_mnemonic();
+        let mut wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+        repo.create(&mnemonic, &mut wallet).unwrap();
+
+        if let Storage::Connection(ref mutex) = repo.storage {
+            let conn = mutex.lock().unwrap();
+            conn.execute(
+                "INSERT INTO name_token_outputs (
+                    txid, vout, value_sat, script_pubkey, derivation_index,
+                    block_height, block_hash, blockindex, spent_block_height, spent_block_hash, evicted_at
+                ) VALUES (?1, 0, 720, X'00', 0, NULL, NULL, NULL, NULL, NULL, NULL)",
+                params![Txid::from_byte_array([0x33; 32]).to_string()],
+            )
+            .unwrap();
+        }
+
+        let err = repo.load().unwrap_err();
+        assert!(matches!(err, WalletRepositoryError::CorruptedState(_)));
+    }
+
+    #[test]
+    fn rejects_legacy_dns_nostr_token_outputs_table_without_mutating_file() {
+        let dir = TempDir::new("legacy_table_name");
+        fs::create_dir_all(dir.path()).unwrap();
+        let db_path = dir.path().join("wallet.sqlite");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            let tx = conn.transaction().unwrap();
+            SqliteNameTokenWalletRepository::init_tables_raw(&tx).unwrap();
+            tx.execute(
+                "ALTER TABLE name_token_outputs RENAME TO dns_nostr_token_outputs",
+                [],
+            )
+            .unwrap();
+            let mnemonic = sample_mnemonic();
+            let wallet = DnsNostrWallet::new(&mnemonic, Network::Regtest).unwrap();
+            tx.execute(
+                "INSERT INTO dns_nostr_wallet (id, mnemonic, next_token_derivation_index) VALUES (0, ?1, 0)",
+                params![mnemonic.to_string()],
+            )
+            .unwrap();
+            wallet.staged().unwrap().persist_to_sqlite(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+        let before = fs::read(&db_path).unwrap();
+        let repo = SqliteNameTokenWalletRepository::open(db_path);
+        assert!(matches!(
+            repo.load().unwrap_err(),
+            WalletRepositoryError::CorruptedState(_)
+        ));
+        let after = fs::read(dir.path().join("wallet.sqlite")).unwrap();
+        assert_eq!(before, after);
     }
 }

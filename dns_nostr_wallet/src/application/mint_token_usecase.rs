@@ -175,7 +175,7 @@ mod test_mint_token_usecase {
     use super::*;
     use crate::adapters::sqlite_name_token_wallet_repository::SqliteNameTokenWalletRepository;
     use crate::domain::blockchain_port::FakeBlockchain;
-    use crate::domain::dns_nostr_token_output::TokenOutputStatus;
+    use crate::domain::name_token_output::TokenOutputStatus;
     use crate::domain::dns_nostr_wallet::DnsNostrWallet;
     use bip39::Mnemonic;
     use bitcoin::absolute::LockTime;
@@ -622,5 +622,97 @@ mod test_mint_token_usecase {
         ));
         assert_eq!(reloaded.token_outputs()[1].status, TokenOutputStatus::Pending);
         assert_eq!(reloaded.token_outputs()[1].derivation_index, 1);
+    }
+
+    #[test]
+    fn execute_blocks_active_name_only_raw_bytes_and_allows_case_distinct_label() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(SyncService),
+        );
+
+        let master_key = bitcoin::bip32::Xpriv::new_master(
+            Network::Regtest,
+            &Mnemonic::parse(MNEMONIC).unwrap().to_seed(""),
+        )
+        .unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let key0 = crate::domain::key_derivation_policy::KeyDerivationPolicy::name_token_utxo_key(
+            &master_key,
+            0,
+        )
+        .unwrap()
+        .to_priv()
+        .public_key(&secp);
+        let key1 = crate::domain::key_derivation_policy::KeyDerivationPolicy::name_token_utxo_key(
+            &master_key,
+            1,
+        )
+        .unwrap()
+        .to_priv()
+        .public_key(&secp);
+        let p2pkh0 = ScriptBuf::new_p2pkh(&key0.pubkey_hash());
+        let p2pkh1 = ScriptBuf::new_p2pkh(&key1.pubkey_hash());
+
+        let alice_name_only = name_token::inscription::Inscription {
+            label: name_token::label::Label::try_new(b"alice".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let upper_bob = name_token::inscription::Inscription {
+            label: name_token::label::Label::try_new(b"BOB".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let s0 = alice_name_only.to_script_pubkey(&p2pkh0).unwrap();
+        let s1 = upper_bob.to_script_pubkey(&p2pkh1).unwrap();
+        let tx_generic = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![
+                TxOut {
+                    value: s0.minimal_non_dust(),
+                    script_pubkey: s0,
+                },
+                TxOut {
+                    value: s1.minimal_non_dust(),
+                    script_pubkey: s1,
+                },
+            ],
+        };
+
+        blockchain.set_sync_hook(move |wallet| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_002,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 2,
+                },
+                txdata: vec![tx_generic.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let err = use_case.execute("alice").unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
+        );
+        assert!(blockchain.broadcasted_txs().is_empty());
+
+        // Clear sync hook after first sync and verify case-distinct "bob" succeeds.
+        blockchain.set_sync_hook(|_| Ok(()));
+        let tx_bob = use_case.execute("bob").unwrap();
+        assert_eq!(blockchain.broadcasted_txs().len(), 1);
+        assert_eq!(blockchain.broadcasted_txs()[0].compute_txid(), tx_bob);
     }
 }
