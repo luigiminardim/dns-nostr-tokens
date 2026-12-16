@@ -12,6 +12,10 @@ serve *args:
 build:
     cargo build --workspace
 
+# Check all workspace targets, failing on any warning
+check:
+    RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
+
 # Run offline workspace unit tests (no Docker needed)
 test:
     cargo test --workspace

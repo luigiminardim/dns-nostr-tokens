@@ -6,7 +6,6 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{
     jsonrpc, Auth, Client, RpcApi,
 };
 use bdk_bitcoind_rpc::Emitter;
-use bdk_wallet::chain::BlockId;
 use bitcoin::{Amount, BlockHash, FeeRate, Transaction, Txid};
 use std::fmt;
 use std::sync::Arc;
@@ -117,44 +116,6 @@ impl fmt::Debug for RpcBlockchainAdapter {
 }
 
 impl BlockchainPort for RpcBlockchainAdapter {
-    fn fetch_tip_anchor(
-        &self,
-        expected_genesis: BlockHash,
-    ) -> Result<Vec<BlockId>, BlockchainError> {
-        const MAX_ANCHOR_HEADERS: usize = 10;
-        let client = self.client()?;
-        Self::verify_genesis(&client, expected_genesis)?;
-
-        let mut hash = client
-            .get_best_block_hash()
-            .map_err(|error| BlockchainError::Rpc(error.to_string()))?;
-        let mut block_ids = Vec::with_capacity(MAX_ANCHOR_HEADERS);
-
-        for _ in 0..MAX_ANCHOR_HEADERS {
-            let header = client
-                .get_block_header_info(&hash)
-                .map_err(|error| BlockchainError::Rpc(error.to_string()))?;
-            let height = u32::try_from(header.height).map_err(|error| {
-                BlockchainError::Rpc(format!("invalid block height {}: {error}", header.height))
-            })?;
-            block_ids.push(BlockId {
-                height,
-                hash: header.hash,
-            });
-            if height == 0 {
-                break;
-            }
-            hash = header.previous_block_hash.ok_or_else(|| {
-                BlockchainError::Rpc(format!(
-                    "block header at height {height} is missing previous_block_hash"
-                ))
-            })?;
-        }
-
-        block_ids.reverse();
-        Ok(block_ids)
-    }
-
     fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError> {
         let client = self.client()?;
         Self::verify_genesis(&client, wallet.genesis_hash())?;

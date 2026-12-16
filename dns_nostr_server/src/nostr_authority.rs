@@ -2,15 +2,15 @@ use crate::nostr_events_repository::NostrEventsRepository;
 use dns_nostr_token::dns_nostr_service::DnsNostrService;
 use dns_nostr_token::dns_nostr_token::DnsNostrToken;
 use dns_nostr_token::label::Label as CoreLabel;
-use std::future::Future;
+use name_token::NameTokenServiceError;
 
 pub trait GetDnsNostrToken: Send + Sync {
-    fn get_token(&self, label: &CoreLabel) -> impl Future<Output = Option<DnsNostrToken>> + Send;
+    fn get_token(&self, label: &CoreLabel) -> Result<Option<DnsNostrToken>, NameTokenServiceError>;
 }
 
 impl GetDnsNostrToken for DnsNostrService {
-    async fn get_token(&self, label: &CoreLabel) -> Option<DnsNostrToken> {
-        self.get_token(label).await
+    fn get_token(&self, label: &CoreLabel) -> Result<Option<DnsNostrToken>, NameTokenServiceError> {
+        self.get_token(label)
     }
 }
 use hickory_server::{
@@ -57,10 +57,7 @@ impl<GetTokenT: GetDnsNostrToken> Authority for NostrAuthority<GetTokenT> {
         rtype: RecordType,
         lookup_options: LookupOptions,
     ) -> Result<Self::Lookup, LookupError> {
-        let authority = self
-            .create_in_memory_zone_authority(name)
-            .await
-            .ok_or_else(|| LookupError::from(ResponseCode::NXDomain))?;
+        let authority = self.create_in_memory_zone_authority(name).await?;
         authority.lookup(name, rtype, lookup_options).await
     }
 
@@ -82,8 +79,7 @@ impl<GetTokenT: GetDnsNostrToken> Authority for NostrAuthority<GetTokenT> {
     ) -> Result<Self::Lookup, LookupError> {
         let authority = self
             .create_in_memory_zone_authority(request.query.name())
-            .await
-            .ok_or_else(|| LookupError::from(ResponseCode::NXDomain))?;
+            .await?;
         authority.search(request, lookup_options).await
     }
 
@@ -138,36 +134,46 @@ impl<GetTokenT: GetDnsNostrToken> NostrAuthority<GetTokenT> {
         }
     }
 
-    async fn create_in_memory_zone_authority(&self, name: &LowerName) -> Option<InMemoryAuthority> {
+    async fn create_in_memory_zone_authority(
+        &self,
+        name: &LowerName,
+    ) -> Result<InMemoryAuthority, LookupError> {
         let zone_file = self.get_zone_file(name).await?;
-        let zone_name = self.extract_zone_name(name)?;
+        let zone_name = self
+            .extract_zone_name(name)
+            .ok_or_else(|| LookupError::from(ResponseCode::NXDomain))?;
         let (_, records) = Parser::new(&zone_file, None, Some(zone_name.clone()))
             .parse()
             .inspect_err(|e| {
                 eprintln!("failed to parse zone file ({:?}):\n: {}", e, zone_file);
             })
-            .ok()?;
+            .map_err(|_| LookupError::from(ResponseCode::NXDomain))?;
         let authority =
             InMemoryAuthority::new(zone_name.clone(), records, ZoneType::Primary, false)
                 .inspect_err(|e| {
                     eprintln!("failed to create authority for {}: {:?}", zone_name, e);
                 })
-                .ok()?;
-        Some(authority)
+                .map_err(|_| LookupError::from(ResponseCode::NXDomain))?;
+        Ok(authority)
     }
 
-    async fn get_zone_file(&self, name: &LowerName) -> Option<String> {
+    async fn get_zone_file(&self, name: &LowerName) -> Result<String, LookupError> {
         let Some(token_label) = self.extract_token_label(name) else {
             eprintln!("DNS lookup rejected: `{name}` is not a valid DNS-Nostr name under `{}`", self.origin());
-            return None;
+            return Err(LookupError::from(ResponseCode::NXDomain));
         };
-        let Some(dns_nostr_token) = self
-            .dns_nostr_token_repository
-            .get_token(&token_label)
-            .await
-        else {
-            eprintln!("DNS lookup miss: no active DNS-Nostr token for label `{token_label}`");
-            return None;
+        let dns_nostr_token = match self.dns_nostr_token_repository.get_token(&token_label) {
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                eprintln!("DNS lookup miss: no active DNS-Nostr token for label `{token_label}`");
+                return Err(LookupError::from(ResponseCode::NXDomain));
+            }
+            Err(err) => {
+                eprintln!(
+                    "DNS lookup error: failed to query DNS-Nostr token for label `{token_label}`: {err}"
+                );
+                return Err(LookupError::ResponseCode(ResponseCode::ServFail));
+            }
         };
         let Some(last_text_note) = self
             .nostr_events_repository
@@ -178,9 +184,9 @@ impl<GetTokenT: GetDnsNostrToken> NostrAuthority<GetTokenT> {
                 "DNS lookup miss: no Nostr text note found for label `{token_label}` (pubkey `{}`)",
                 dns_nostr_token.nostr_pubkey
             );
-            return None;
+            return Err(LookupError::from(ResponseCode::NXDomain));
         };
-        Some(last_text_note.content)
+        Ok(last_text_note.content)
     }
 
     /// Check if the domain name has the shape "[<subdomain>.]<label>.<oringin>."
@@ -235,9 +241,43 @@ mod test_nostr_authority {
     struct GetDnsNostrTokenStub {}
 
     impl GetDnsNostrToken for GetDnsNostrTokenStub {
-        async fn get_token(&self, _label: &CoreLabel) -> Option<DnsNostrToken> {
-            None
+        fn get_token(
+            &self,
+            _label: &CoreLabel,
+        ) -> Result<Option<DnsNostrToken>, NameTokenServiceError> {
+            Ok(None)
         }
+    }
+
+    struct FailingGetDnsNostrTokenStub;
+
+    impl GetDnsNostrToken for FailingGetDnsNostrTokenStub {
+        fn get_token(
+            &self,
+            _label: &CoreLabel,
+        ) -> Result<Option<DnsNostrToken>, NameTokenServiceError> {
+            Err(NameTokenServiceError::Repository(
+                name_token::NameTokenRepositoryError::Storage("sqlite error".to_string()),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lookup_returns_servfail_on_repository_error() {
+        let authority = NostrAuthority::new(
+            "nostr.dns.name.".parse().unwrap(),
+            FailingGetDnsNostrTokenStub,
+            NostrEventsRepository::new("ws://localhost:8080".to_string()),
+        );
+        let name: LowerName = "alice.nostr.dns.name.".parse().unwrap();
+        let err = authority
+            .lookup(&name, RecordType::TXT, LookupOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            LookupError::ResponseCode(ResponseCode::ServFail)
+        ));
     }
 
     #[test]

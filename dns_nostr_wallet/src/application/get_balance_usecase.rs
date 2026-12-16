@@ -2,7 +2,6 @@ use crate::domain::blockchain_port::{BlockchainError, BlockchainPort};
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bitcoin::{Amount, Network};
 use std::fmt;
 use std::sync::Arc;
@@ -13,7 +12,6 @@ pub struct GetBalanceUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +22,6 @@ pub enum GetBalanceUsecaseError {
         stored: Network,
     },
     Blockchain(BlockchainError),
-    Sync(SyncServiceError),
     Wallet(String),
 }
 
@@ -33,13 +30,11 @@ impl GetBalanceUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -55,7 +50,7 @@ impl GetBalanceUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         self.repository.save(&mut wallet)?;
         Ok(wallet.spendable_balance())
     }
@@ -64,12 +59,6 @@ impl GetBalanceUsecase {
 impl From<BlockchainError> for GetBalanceUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
-    }
-}
-
-impl From<SyncServiceError> for GetBalanceUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
     }
 }
 
@@ -91,7 +80,6 @@ impl fmt::Display for GetBalanceUsecaseError {
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
-            Self::Sync(error) => write!(formatter, "{error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
         }
     }
@@ -200,7 +188,6 @@ mod test_get_balance_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             blockchain,
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap();
@@ -223,7 +210,6 @@ mod test_get_balance_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap_err();
@@ -238,7 +224,6 @@ mod test_get_balance_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap_err();
@@ -261,14 +246,13 @@ mod test_get_balance_usecase {
             Network::Regtest,
             repository,
             blockchain,
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap_err();
         assert_eq!(
             err,
-            GetBalanceUsecaseError::Sync(SyncServiceError::Blockchain(BlockchainError::Rpc(
-                "connection refused".into()
+            GetBalanceUsecaseError::Blockchain(BlockchainError::Rpc(
+                "connection refused".into(
             )))
         );
     }

@@ -1,10 +1,9 @@
-use crate::domain::blockchain_port::BlockchainPort;
+use crate::domain::blockchain_port::{BlockchainError, BlockchainPort};
 use crate::domain::dns_nostr_wallet::WalletError;
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
 use crate::domain::nostr_relay_port::{NostrRelayError, NostrRelayPort};
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use crate::domain::zone_file::{ZoneFile, ZoneFileError};
 use bitcoin::Network;
 use dns_nostr_token::label::{InvalidLabel, Label};
@@ -18,7 +17,6 @@ pub struct PublishDnsUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
     nostr_relay: Arc<dyn NostrRelayPort>,
 }
 
@@ -31,12 +29,16 @@ pub enum PublishDnsUsecaseError {
         configured: Network,
         stored: Network,
     },
-    Sync(SyncServiceError),
+    Blockchain(BlockchainError),
     TokenNotFound(Label),
     TokenMissingDnsNostrSection(Label),
     TokenPendingConfirmation(Label),
     TokenSpent(Label),
     TokenEvicted(Label),
+    TokenNotGlobalRoot {
+        label: Label,
+        root_outpoint: bitcoin::OutPoint,
+    },
     TokenPubkeyMismatch {
         label: Label,
         expected: PublicKey,
@@ -50,14 +52,12 @@ impl PublishDnsUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-        nostr_relay: Arc<dyn NostrRelayPort>,
+            nostr_relay: Arc<dyn NostrRelayPort>,
     ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
             nostr_relay,
         }
     }
@@ -82,7 +82,7 @@ impl PublishDnsUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         self.repository.save(&mut wallet)?;
 
         let event = wallet.sign_dns_zone_event(&label, &zone_file)?;
@@ -97,9 +97,9 @@ impl From<WalletRepositoryError> for PublishDnsUsecaseError {
     }
 }
 
-impl From<SyncServiceError> for PublishDnsUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
+impl From<BlockchainError> for PublishDnsUsecaseError {
+    fn from(error: BlockchainError) -> Self {
+        Self::Blockchain(error)
     }
 }
 
@@ -119,6 +119,13 @@ impl From<WalletError> for PublishDnsUsecaseError {
             WalletError::TokenPendingConfirmation(label) => Self::TokenPendingConfirmation(label),
             WalletError::TokenSpent(label) => Self::TokenSpent(label),
             WalletError::TokenEvicted(label) => Self::TokenEvicted(label),
+            WalletError::TokenNotGlobalRoot {
+                label,
+                root_outpoint,
+            } => Self::TokenNotGlobalRoot {
+                label,
+                root_outpoint,
+            },
             WalletError::TokenPubkeyMismatch { label, expected } => {
                 Self::TokenPubkeyMismatch { label, expected }
             }
@@ -140,7 +147,7 @@ impl fmt::Display for PublishDnsUsecaseError {
                 formatter,
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
-            Self::Sync(error) => write!(formatter, "{error}"),
+            Self::Blockchain(error) => write!(formatter, "{error}"),
             Self::TokenNotFound(label) => {
                 write!(formatter, "no token found in this wallet for label `{label}`")
             }
@@ -159,6 +166,13 @@ impl fmt::Display for PublishDnsUsecaseError {
             Self::TokenEvicted(label) => write!(
                 formatter,
                 "mint transaction for label `{label}` was evicted from the mempool"
+            ),
+            Self::TokenNotGlobalRoot {
+                label,
+                root_outpoint,
+            } => write!(
+                formatter,
+                "this wallet does not hold the confirmed global valid root token for label `{label}` (global root outpoint: {root_outpoint})"
             ),
             Self::TokenPubkeyMismatch { label, expected } => write!(
                 formatter,
@@ -313,7 +327,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         );
 
@@ -342,7 +355,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -354,7 +366,6 @@ text IN TXT \"hello\"
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -389,7 +400,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -428,7 +438,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -452,7 +461,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -478,7 +486,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         );
         assert_eq!(
@@ -535,7 +542,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             repo_spent,
             bc_spent,
-            Arc::new(SyncService),
             Arc::new(FakeNostrRelay::new()),
         );
         assert_eq!(
@@ -600,7 +606,6 @@ text IN TXT \"hello\"
             Network::Regtest,
             repo_name_only,
             bc_name_only,
-            Arc::new(SyncService),
             Arc::clone(&relay_name_only) as Arc<dyn NostrRelayPort>,
         );
         assert_eq!(
@@ -625,10 +630,12 @@ text IN TXT \"hello\"
             Network::Regtest,
             repo_coexist,
             bc_coexist,
-            Arc::new(SyncService),
             Arc::clone(&relay_coexist) as Arc<dyn NostrRelayPort>,
         );
-        assert!(uc_coexist.execute("alice", VALID_ZONE).is_ok());
-        assert_eq!(relay_coexist.published_events().len(), 1);
+        assert_eq!(
+            uc_coexist.execute("alice", VALID_ZONE).unwrap_err(),
+            PublishDnsUsecaseError::TokenMissingDnsNostrSection(Label::new("alice").unwrap())
+        );
+        assert_eq!(relay_coexist.published_events().len(), 0);
     }
 }

@@ -8,7 +8,7 @@ use crate::application::list_tokens_usecase::{ListTokensUsecase, ListTokensUseca
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
-use crate::domain::name_token_output::{ActiveTokenStatus, OwnedNameToken};
+use crate::domain::name_token_output::{ActiveTokenStatus, OwnedNameToken, TokenValidityStatus};
 use crate::domain::zone_file::MAX_ZONE_FILE_BYTES;
 use bitcoin::hex::DisplayHex;
 use bitcoin::Denomination;
@@ -328,6 +328,7 @@ struct TokenListEntryDto {
     label_hex: String,
     outpoint: String,
     status: &'static str,
+    validity: &'static str,
     block_height: Option<u32>,
     confirmations: u32,
     nostr_pubkey: Option<String>,
@@ -348,11 +349,17 @@ impl From<OwnedNameToken> for TokenListEntryDto {
                 confirmations,
             } => ("confirmed", Some(block_height), confirmations),
         };
+        let validity = match token.validity {
+            TokenValidityStatus::Valid => "valid",
+            TokenValidityStatus::NonRoot => "non_root",
+            TokenValidityStatus::Pending => "pending",
+        };
         Self {
             label,
             label_hex,
             outpoint: token.outpoint.to_string(),
             status,
+            validity,
             block_height,
             confirmations,
             nostr_pubkey: token.nostr_pubkey.map(|pk| pk.to_hex()),
@@ -367,7 +374,6 @@ mod test_cli_controller {
     use crate::domain::blockchain_port::{BlockchainError, BlockchainPort, FakeBlockchain};
     use crate::domain::name_token_wallet_repository::NameTokenWalletRepository;
     use crate::domain::nostr_relay_port::{FakeNostrRelay, NostrRelayPort};
-    use crate::domain::sync_service::SyncService;
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version as BlockVersion};
     use bitcoin::hashes::Hash;
@@ -402,51 +408,43 @@ mod test_cli_controller {
         blockchain: Arc<dyn BlockchainPort>,
         nostr_relay: Arc<dyn NostrRelayPort>,
     ) -> CliController {
-        let sync_service = Arc::new(SyncService);
         CliController::new(
             CreateWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             ImportWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             GetReceiveAddressUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             GetBalanceUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             SendBitcoinUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             MintTokenUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
+                ),
             ListTokensUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                Arc::clone(&sync_service),
-            ),
-            PublishDnsUsecase::new(network, repository, blockchain, sync_service, nostr_relay),
+                ),
+            PublishDnsUsecase::new(network, repository, blockchain, nostr_relay),
         )
     }
 
@@ -1166,13 +1164,14 @@ mod test_cli_controller {
         assert_eq!(items.len(), 9);
         for item in items {
             let obj = item.as_object().unwrap();
-            assert_eq!(obj.len(), 7);
+            assert_eq!(obj.len(), 8);
             assert!(!obj.contains_key("derivation_index"));
             for key in [
                 "label",
                 "label_hex",
                 "outpoint",
                 "status",
+                "validity",
                 "block_height",
                 "confirmations",
                 "nostr_pubkey",

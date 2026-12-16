@@ -141,13 +141,17 @@ impl BlockchainWatcher {
         );
 
         while let Some(emission) = emitter.next_block()? {
-            self.name_token_service
-                .apply_block_connected_to(
-                    &emission.block,
-                    emission.block_height(),
-                    emission.connected_to(),
-                )
-                .await;
+            if let Err(err) = self.name_token_service.apply_block_connected_to(
+                &emission.block,
+                emission.block_height(),
+                emission.connected_to(),
+            ) {
+                eprintln!(
+                    "Error applying block at height {}: {err}",
+                    emission.block_height()
+                );
+                break;
+            }
             println!("Synced block at height {}", emission.block_height());
         }
         Ok(())

@@ -1,5 +1,4 @@
 use crate::domain::dns_nostr_wallet::DnsNostrWallet;
-use bdk_wallet::chain::BlockId;
 use bitcoin::{BlockHash, FeeRate, Transaction, Txid};
 use std::fmt;
 
@@ -32,11 +31,6 @@ impl std::error::Error for BlockchainError {}
 
 /// Synchronous blockchain port abstracting Bitcoin Core JSON-RPC operations.
 pub trait BlockchainPort {
-    /// Verifies the node's genesis hash and returns up to 10 linked headers ending at the active
-    /// tip in ascending height order, without downloading full blocks.
-    fn fetch_tip_anchor(&self, expected_genesis: BlockHash)
-        -> Result<Vec<BlockId>, BlockchainError>;
-
     /// Verifies the node's genesis hash, streams confirmed blocks from the wallet's persisted
     /// checkpoint, and reconciles evicted wallet-originated unconfirmed transactions.
     fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError>;
@@ -58,11 +52,9 @@ type SyncHook = Box<dyn FnMut(&mut DnsNostrWallet) -> Result<(), BlockchainError
 
 #[cfg(test)]
 struct FakeBlockchainState {
-    tip_anchor_calls: usize,
     sync_calls: usize,
     estimate_fee_rate_calls: usize,
     broadcast_calls: usize,
-    tip_anchor_result: Result<Vec<BlockId>, BlockchainError>,
     sync_hook: Option<SyncHook>,
     fee_rate_result: Result<FeeRate, BlockchainError>,
     broadcast_error: Option<BlockchainError>,
@@ -74,21 +66,15 @@ impl FakeBlockchain {
     pub fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(FakeBlockchainState {
-                tip_anchor_calls: 0,
                 sync_calls: 0,
                 estimate_fee_rate_calls: 0,
                 broadcast_calls: 0,
-                tip_anchor_result: Ok(Vec::new()),
                 sync_hook: None,
                 fee_rate_result: Ok(FeeRate::from_sat_per_kwu(250)),
                 broadcast_error: None,
                 broadcasted_txs: Vec::new(),
             }),
         }
-    }
-
-    pub fn set_tip_anchor_result(&self, result: Result<Vec<BlockId>, BlockchainError>) {
-        self.state.lock().unwrap().tip_anchor_result = result;
     }
 
     pub fn set_sync_hook<F>(&self, hook: F)
@@ -108,10 +94,6 @@ impl FakeBlockchain {
 
     pub fn set_broadcast_error(&self, error: Option<BlockchainError>) {
         self.state.lock().unwrap().broadcast_error = error;
-    }
-
-    pub fn tip_anchor_calls(&self) -> usize {
-        self.state.lock().unwrap().tip_anchor_calls
     }
 
     pub fn sync_calls(&self) -> usize {
@@ -140,15 +122,6 @@ impl Default for FakeBlockchain {
 
 #[cfg(test)]
 impl BlockchainPort for FakeBlockchain {
-    fn fetch_tip_anchor(
-        &self,
-        _expected_genesis: BlockHash,
-    ) -> Result<Vec<BlockId>, BlockchainError> {
-        let mut state = self.state.lock().unwrap();
-        state.tip_anchor_calls += 1;
-        state.tip_anchor_result.clone()
-    }
-
     fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError> {
         let mut state = self.state.lock().unwrap();
         state.sync_calls += 1;

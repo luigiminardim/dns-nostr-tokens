@@ -130,6 +130,7 @@ Prerequisites: Rust toolchain, Docker & Docker Compose, and `just`.
 
 ```bash
 just build                                      # build all workspace crates
+just check                                      # check all workspace targets with -D warnings (run before tests)
 just test                                       # offline workspace unit tests (no Docker needed)
 just test-e2e                                   # run self-contained full-stack E2E suite (starts Docker + spawns dns_nostr_server)
 just containers-up                              # start bitcoin-core (regtest) + nostr-relay and wait until healthy
@@ -169,6 +170,7 @@ just dns-query <label> [type]                   # query local dns_nostr_server v
 
 ## Code Style
 
+- Never fix a warning or an error by silencing it (e.g. `_` prefixes, `#[allow(...)]`, or `let _ = ...`), unless there is a reasonable justification.
 - Module-per-file; tests co-located as `#[cfg(test)] mod test_<module_name>` at the bottom of each file.
 - Domain ports are async traits (`async-trait` or `impl Future`); domain and use-case errors are explicit enums, not strings.
 - Domain value types derive `Debug, Clone, PartialEq, Eq` (plus `serde` when serialized); entities holding secret keys implement custom `Debug` to avoid leaking secrets.

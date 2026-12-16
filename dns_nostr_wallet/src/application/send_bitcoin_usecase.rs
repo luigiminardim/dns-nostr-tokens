@@ -3,7 +3,6 @@ use crate::domain::dns_nostr_wallet::WalletError;
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bitcoin::{Address, Amount, Denomination, Network, Txid};
 use std::fmt;
 use std::str::FromStr;
@@ -15,7 +14,6 @@ pub struct SendBitcoinUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +38,6 @@ pub enum SendBitcoinUsecaseError {
         immature: Amount,
     },
     Blockchain(BlockchainError),
-    Sync(SyncServiceError),
     Wallet(String),
     BroadcastSucceededButPersistFailed {
         txid: Txid,
@@ -53,13 +50,11 @@ impl SendBitcoinUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -78,7 +73,7 @@ impl SendBitcoinUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         // Pre-broadcast save preserves sync progress before fee estimation / tx build / broadcast.
         self.repository.save(&mut wallet)?;
 
@@ -128,12 +123,6 @@ impl SendBitcoinUsecase {
 impl From<BlockchainError> for SendBitcoinUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
-    }
-}
-
-impl From<SyncServiceError> for SendBitcoinUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
     }
 }
 
@@ -190,7 +179,6 @@ impl fmt::Display for SendBitcoinUsecaseError {
                 "insufficient funds: needed {needed}, available {available}, immature {immature}"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
-            Self::Sync(error) => write!(formatter, "{error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
             Self::BroadcastSucceededButPersistFailed { txid, reason } => write!(
                 formatter,
@@ -338,7 +326,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
         let valid_regtest_addr = recipient_address(Network::Regtest);
 
@@ -380,7 +367,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute(&valid_regtest_addr, "0.1")
         .unwrap_err();
@@ -391,7 +377,6 @@ mod test_send_bitcoin_usecase {
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute(MAINNET_ADDRESS, "0.1")
         .unwrap_err();
@@ -431,7 +416,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             blockchain,
-            Arc::new(SyncService),
         )
         .execute(&recipient_address(Network::Regtest), "1.0")
         .unwrap_err();
@@ -462,7 +446,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             blockchain,
-            Arc::new(SyncService),
         )
         .execute(&recipient_address(Network::Regtest), "0.25")
         .unwrap_err();
@@ -491,7 +474,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             failing_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute(&recipient_address(Network::Regtest), "0.25")
         .unwrap_err();
@@ -516,7 +498,6 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let recipient = recipient_address(Network::Regtest);

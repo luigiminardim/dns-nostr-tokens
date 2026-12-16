@@ -36,13 +36,20 @@ async fn main() -> ExitCode {
         }
     };
 
-    let name_token_service = match NameTokenService::new(name_token_repository).await {
+    let name_token_service = match NameTokenService::new(name_token_repository) {
         Ok(service) => Arc::new(service),
         Err(NameTokenServiceError::MissingGenesis) => {
             eprintln!(
                 "Error: persisted SQLite database `{}` is missing height 0 (genesis). \
                  Remove it to resync from scratch: rm {}*",
                 config.db_path.display(),
+                config.db_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!(
+                "Error: failed to initialize NameTokenService from `{}`: {err}",
                 config.db_path.display()
             );
             return ExitCode::FAILURE;

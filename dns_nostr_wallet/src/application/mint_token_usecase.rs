@@ -3,7 +3,6 @@ use crate::domain::dns_nostr_wallet::WalletError;
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bitcoin::{Amount, Network, Txid};
 use dns_nostr_token::label::{InvalidLabel, Label};
 use std::fmt;
@@ -16,7 +15,6 @@ pub struct MintTokenUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,14 +25,17 @@ pub enum MintTokenUsecaseError {
         configured: Network,
         stored: Network,
     },
-    LabelAlreadyMinted(Label),
+    LabelAlreadyRegistered {
+        label: Label,
+        root_outpoint: bitcoin::OutPoint,
+    },
+    LabelAlreadyPending(Label),
     InsufficientFunds {
         needed: Amount,
         available: Amount,
         immature: Amount,
     },
     Blockchain(BlockchainError),
-    Sync(SyncServiceError),
     Wallet(String),
     BroadcastSucceededButPersistFailed {
         txid: Txid,
@@ -47,13 +48,11 @@ impl MintTokenUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -71,13 +70,19 @@ impl MintTokenUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         // Save #1 preserves sync progress (including confirmations and mempool evictions)
         // before fee estimation, transaction building, or broadcast.
         self.repository.save(&mut wallet)?;
 
-        if wallet.has_active_token_for_label(&label) {
-            return Err(MintTokenUsecaseError::LabelAlreadyMinted(label));
+        if let Some(root) = wallet.global_name_token(&label)? {
+            return Err(MintTokenUsecaseError::LabelAlreadyRegistered {
+                label,
+                root_outpoint: root.last_outpoint(),
+            });
+        }
+        if wallet.has_pending_token_for_label(&label) {
+            return Err(MintTokenUsecaseError::LabelAlreadyPending(label));
         }
 
         let fee_rate = self.blockchain.estimate_fee_rate()?;
@@ -101,12 +106,6 @@ impl From<BlockchainError> for MintTokenUsecaseError {
     }
 }
 
-impl From<SyncServiceError> for MintTokenUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
-    }
-}
-
 impl From<WalletRepositoryError> for MintTokenUsecaseError {
     fn from(error: WalletRepositoryError) -> Self {
         Self::Wallet(error.to_string())
@@ -125,7 +124,14 @@ impl From<WalletError> for MintTokenUsecaseError {
                 available,
                 immature,
             },
-            WalletError::LabelAlreadyMinted(label) => Self::LabelAlreadyMinted(label),
+            WalletError::LabelAlreadyRegistered {
+                label,
+                root_outpoint,
+            } => Self::LabelAlreadyRegistered {
+                label,
+                root_outpoint,
+            },
+            WalletError::LabelAlreadyPending(label) => Self::LabelAlreadyPending(label),
             other => Self::Wallet(other.to_string()),
         }
     }
@@ -143,12 +149,17 @@ impl fmt::Display for MintTokenUsecaseError {
                 formatter,
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
-            Self::LabelAlreadyMinted(label) => {
-                write!(
-                    formatter,
-                    "wallet already holds an active token UTXO for label `{label}`"
-                )
-            }
+            Self::LabelAlreadyRegistered {
+                label,
+                root_outpoint,
+            } => write!(
+                formatter,
+                "label `{label}` is already globally registered on-chain (root outpoint: {root_outpoint})"
+            ),
+            Self::LabelAlreadyPending(label) => write!(
+                formatter,
+                "wallet already has a pending mint transaction for label `{label}`"
+            ),
             Self::InsufficientFunds {
                 needed,
                 available,
@@ -158,7 +169,6 @@ impl fmt::Display for MintTokenUsecaseError {
                 "insufficient funds: needed {needed}, available {available}, immature {immature}"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
-            Self::Sync(error) => write!(formatter, "{error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
             Self::BroadcastSucceededButPersistFailed { txid, reason } => write!(
                 formatter,
@@ -325,7 +335,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let err = use_case.execute("Bad_Label").unwrap_err();
@@ -349,7 +358,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute("alice")
         .unwrap_err();
@@ -360,7 +368,6 @@ mod test_mint_token_usecase {
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute("alice")
         .unwrap_err();
@@ -382,7 +389,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute("alice")
         .unwrap_err();
@@ -402,7 +408,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
@@ -413,7 +418,7 @@ mod test_mint_token_usecase {
         let err = use_case.execute("alice").unwrap_err();
         assert_eq!(
             err,
-            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
+            MintTokenUsecaseError::LabelAlreadyPending(Label::new("alice").unwrap())
         );
         assert_eq!(blockchain.estimate_fee_rate_calls(), 1);
         assert_eq!(blockchain.broadcast_calls(), 1);
@@ -465,7 +470,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute("alice")
         .unwrap_err();
@@ -493,7 +497,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             failing_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute("alice")
         .unwrap_err();
@@ -518,7 +521,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
@@ -547,7 +549,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
@@ -573,10 +574,11 @@ mod test_mint_token_usecase {
         });
         // While Confirmed, re-minting is still blocked.
         let err = use_case.execute("alice").unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             err,
-            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
-        );
+            MintTokenUsecaseError::LabelAlreadyRegistered { label, .. }
+                if label == Label::new("alice").unwrap()
+        ));
 
         // Spend the confirmed token in block 3 -> re-mint succeeds at index 1.
         let spend_tx = Transaction {
@@ -632,7 +634,6 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let master_key = bitcoin::bip32::Xpriv::new_master(
@@ -703,10 +704,11 @@ mod test_mint_token_usecase {
         });
 
         let err = use_case.execute("alice").unwrap_err();
-        assert_eq!(
+        assert!(matches!(
             err,
-            MintTokenUsecaseError::LabelAlreadyMinted(Label::new("alice").unwrap())
-        );
+            MintTokenUsecaseError::LabelAlreadyRegistered { label, .. }
+                if label == Label::new("alice").unwrap()
+        ));
         assert!(blockchain.broadcasted_txs().is_empty());
 
         // Clear sync hook after first sync and verify case-distinct "bob" succeeds.

@@ -3,7 +3,6 @@ use crate::domain::dns_nostr_wallet::{DnsNostrWallet, WalletError};
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bip39::Mnemonic;
 use bitcoin::Network;
 use std::fmt;
@@ -15,13 +14,11 @@ pub struct ImportWalletUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportWalletUsecaseError {
     Blockchain(BlockchainError),
-    Sync(SyncServiceError),
     InvalidMnemonic(String),
     WalletAlreadyExists,
     Wallet(String),
@@ -32,13 +29,11 @@ impl ImportWalletUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -49,7 +44,7 @@ impl ImportWalletUsecase {
         }
 
         let mut wallet = DnsNostrWallet::new(&mnemonic, self.network)?;
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         self.repository.create(&mnemonic, &mut wallet)?;
         Ok(())
     }
@@ -68,12 +63,6 @@ impl ImportWalletUsecase {
 impl From<BlockchainError> for ImportWalletUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
-    }
-}
-
-impl From<SyncServiceError> for ImportWalletUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
     }
 }
 
@@ -96,7 +85,6 @@ impl fmt::Display for ImportWalletUsecaseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blockchain(error) => write!(formatter, "{error}"),
-            Self::Sync(error) => write!(formatter, "{error}"),
             Self::InvalidMnemonic(error) => write!(formatter, "invalid seed phrase: {error}"),
             Self::WalletAlreadyExists => write!(formatter, "a wallet already exists"),
             Self::Wallet(error) => write!(formatter, "{error}"),
@@ -136,7 +124,6 @@ mod test_import_wallet_usecase {
             Network::Regtest,
             repository,
             blockchain,
-            Arc::new(SyncService),
         )
         .execute(phrase)
     }
@@ -200,8 +187,8 @@ mod test_import_wallet_usecase {
         let err = import(Arc::clone(&repository), blockchain, VALID).unwrap_err();
         assert_eq!(
             err,
-            ImportWalletUsecaseError::Sync(SyncServiceError::Blockchain(BlockchainError::Rpc(
-                "rpc down".into()
+            ImportWalletUsecaseError::Blockchain(BlockchainError::Rpc(
+                "rpc down".into(
             )))
         );
         assert!(repository.load().unwrap().is_none());

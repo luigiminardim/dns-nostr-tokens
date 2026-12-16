@@ -1,15 +1,14 @@
-use async_trait::async_trait;
 use bdk_chain::BlockId;
 use bitcoin::{
     hex::{Case, DisplayHex, FromHex},
     BlockHash, OutPoint,
 };
-use name_token::{Label, NameToken, NameTokenEvent, NameTokenRepository};
+use name_token::{Label, NameToken, NameTokenEvent, NameTokenRepository, NameTokenRepositoryError};
 use std::{
     fmt,
     path::Path,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 #[derive(Debug)]
@@ -118,53 +117,111 @@ impl SqliteNameTokenRepository {
         transaction.commit()
     }
 
-    fn name_token_from_row(row: &rusqlite::Row) -> NameToken {
-        let label_hex: String = row.get(0).unwrap();
-        let events_json: String = row.get(1).unwrap();
-        let events: Vec<NameTokenEvent> =
-            serde_json::from_str(&events_json).expect("Failed to parse events JSON");
-        NameToken::new(
-            Label::try_from(Vec::<u8>::from_hex(&label_hex).expect("Invalid label hex"))
-                .expect("Invalid label length"),
-            events,
-        )
+    fn lock_connection(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, NameTokenRepositoryError> {
+        self.connection
+            .lock()
+            .map_err(|_| NameTokenRepositoryError::CorruptedState("SQLite mutex poisoned".to_string()))
+    }
+
+    fn storage_err(err: impl fmt::Display) -> NameTokenRepositoryError {
+        NameTokenRepositoryError::Storage(err.to_string())
+    }
+
+    fn name_token_from_row(row: &rusqlite::Row) -> Result<NameToken, NameTokenRepositoryError> {
+        let label_hex: String = row.get(0).map_err(Self::storage_err)?;
+        let events_json: String = row.get(1).map_err(Self::storage_err)?;
+        let events: Vec<NameTokenEvent> = serde_json::from_str(&events_json)
+            .map_err(|e| NameTokenRepositoryError::CorruptedState(format!("invalid events_json: {e}")))?;
+        if events.is_empty() {
+            return Err(NameTokenRepositoryError::CorruptedState(
+                "persisted name_token has empty events".to_string(),
+            ));
+        }
+        let label_bytes = Vec::<u8>::from_hex(&label_hex)
+            .map_err(|e| NameTokenRepositoryError::CorruptedState(format!("invalid label_hex: {e}")))?;
+        let label = Label::try_from(label_bytes)
+            .map_err(|e| NameTokenRepositoryError::CorruptedState(format!("invalid label: {e}")))?;
+        Ok(NameToken::new(label, events))
+    }
+
+    fn upsert_name_token(
+        transaction: &rusqlite::Transaction<'_>,
+        updated_token: &NameToken,
+    ) -> Result<(), NameTokenRepositoryError> {
+        let events_json = serde_json::to_string(updated_token.events())
+            .map_err(|e| NameTokenRepositoryError::CorruptedState(format!("failed to serialize events: {e}")))?;
+        transaction
+            .execute(
+                "INSERT INTO name_tokens (
+                    first_txid,
+                    first_vout,
+                    label_hex,
+                    events_json,
+                    last_txid,
+                    last_vout
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(first_txid, first_vout) DO UPDATE SET
+                    events_json=excluded.events_json,
+                    last_txid=excluded.last_txid,
+                    last_vout=excluded.last_vout",
+                rusqlite::params![
+                    updated_token.first_position().txid().to_string(),
+                    updated_token.first_position().vout(),
+                    updated_token.label().as_ref().to_vec().to_hex_string(Case::Lower),
+                    events_json,
+                    updated_token.last_position().txid().to_string(),
+                    updated_token.last_position().vout(),
+                ],
+            )
+            .map_err(Self::storage_err)?;
+        Ok(())
     }
 }
 
-#[async_trait]
 impl NameTokenRepository for SqliteNameTokenRepository {
-    async fn get_name_token_by_outpoint(&self, outpoint: OutPoint) -> Option<NameToken> {
-        let connection = self.connection.lock().unwrap();
+    fn get_name_token_by_outpoint(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<NameToken>, NameTokenRepositoryError> {
+        let connection = self.lock_connection()?;
         let mut statement = connection
             .prepare(
                 "SELECT label_hex, events_json FROM name_tokens WHERE last_txid = ?1 AND last_vout = ?2",
             )
-            .unwrap();
+            .map_err(Self::storage_err)?;
         let params = rusqlite::params![outpoint.txid.to_string(), outpoint.vout];
-        let mut rows = statement.query(params).unwrap();
-        rows.next().unwrap().map(Self::name_token_from_row)
+        let mut rows = statement.query(params).map_err(Self::storage_err)?;
+        match rows.next().map_err(Self::storage_err)? {
+            Some(row) => Ok(Some(Self::name_token_from_row(row)?)),
+            None => Ok(None),
+        }
     }
 
-    async fn get_name_tokens_by_label(&self, label: &Label) -> Vec<NameToken> {
-        let connection = self.connection.lock().unwrap();
+    fn get_name_tokens_by_label(
+        &self,
+        label: &Label,
+    ) -> Result<Vec<NameToken>, NameTokenRepositoryError> {
+        let connection = self.lock_connection()?;
         let mut statement = connection
             .prepare("SELECT label_hex, events_json FROM name_tokens WHERE label_hex = ?1")
-            .unwrap();
+            .map_err(Self::storage_err)?;
         let params = rusqlite::params![&label.as_ref().to_vec().to_hex_string(Case::Lower)];
-        let name_tokens = statement
-            .query_map(params, |row| Ok(Self::name_token_from_row(row)))
-            .expect("Failed to query name tokens");
-        name_tokens.filter_map(Result::ok).collect()
+        let mut rows = statement.query(params).map_err(Self::storage_err)?;
+        let mut tokens = Vec::new();
+        while let Some(row) = rows.next().map_err(Self::storage_err)? {
+            tokens.push(Self::name_token_from_row(row)?);
+        }
+        Ok(tokens)
     }
 
-    async fn save_block_updates(
+    fn save_block_updates(
         &self,
         block_hash: BlockHash,
         height: u32,
         updated_name_tokens: &[NameToken],
-    ) {
-        let mut connection = self.connection.lock().unwrap();
-        let transaction = connection.transaction().unwrap();
+    ) -> Result<(), NameTokenRepositoryError> {
+        let mut connection = self.lock_connection()?;
+        let transaction = connection.transaction().map_err(Self::storage_err)?;
 
         transaction
             .execute(
@@ -172,73 +229,56 @@ impl NameTokenRepository for SqliteNameTokenRepository {
                 ON CONFLICT(height) DO UPDATE SET blockhash = excluded.blockhash",
                 rusqlite::params![height, block_hash.to_string()],
             )
-            .expect("Failed to upsert chain checkpoint");
+            .map_err(Self::storage_err)?;
 
         for updated_token in updated_name_tokens {
-            let events_json = serde_json::to_string(updated_token.events())
-                .expect("Failed to serialize events");
-
-            transaction
-                .execute(
-                    "INSERT INTO name_tokens (
-                        first_txid,
-                        first_vout,
-                        label_hex,
-                        events_json,
-                        last_txid,
-                        last_vout
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(first_txid, first_vout) DO UPDATE SET
-                        events_json=excluded.events_json,
-                        last_txid=excluded.last_txid,
-                        last_vout=excluded.last_vout",
-                    rusqlite::params![
-                        updated_token.first_position().txid().to_string(),
-                        updated_token.first_position().vout(),
-                        updated_token.label().as_ref().to_vec().to_hex_string(Case::Lower),
-                        events_json,
-                        updated_token.last_position().txid().to_string(),
-                        updated_token.last_position().vout(),
-                    ],
-                )
-                .expect("Failed to upsert name token");
+            Self::upsert_name_token(&transaction, updated_token)?;
         }
-        transaction.commit().expect("Failed to commit transaction");
+        transaction.commit().map_err(Self::storage_err)
     }
 
-    async fn get_name_tokens_by_block(&self, block_id: BlockId) -> Vec<NameToken> {
-        let connection = self.connection.lock().unwrap();
+    fn get_name_tokens_by_block(
+        &self,
+        block_id: BlockId,
+    ) -> Result<Vec<NameToken>, NameTokenRepositoryError> {
+        let connection = self.lock_connection()?;
         let mut statement = connection
             .prepare("SELECT label_hex, events_json FROM name_tokens")
-            .unwrap();
-        let mut rows = statement.query([]).unwrap();
+            .map_err(Self::storage_err)?;
+        let mut rows = statement.query([]).map_err(Self::storage_err)?;
 
         let mut affected = Vec::new();
-        while let Some(row) = rows.next().unwrap() {
-            let token = Self::name_token_from_row(row);
+        while let Some(row) = rows.next().map_err(Self::storage_err)? {
+            let token = Self::name_token_from_row(row)?;
             if token.last_position().block_id() == block_id {
                 affected.push(token);
             }
         }
-        affected
+        Ok(affected)
     }
 
-    async fn undo_block_updates(&self, block_id: BlockId, updated_name_tokens: &[NameToken]) {
-        let mut connection = self.connection.lock().unwrap();
-        let transaction = connection.transaction().unwrap();
+    fn undo_block_updates(
+        &self,
+        block_id: BlockId,
+        updated_name_tokens: &[NameToken],
+    ) -> Result<(), NameTokenRepositoryError> {
+        let mut connection = self.lock_connection()?;
+        let transaction = connection.transaction().map_err(Self::storage_err)?;
 
         let mut tokens_to_delete = Vec::new();
         {
             let mut statement = transaction
                 .prepare("SELECT first_txid, first_vout, events_json FROM name_tokens")
-                .unwrap();
-            let mut rows = statement.query([]).unwrap();
+                .map_err(Self::storage_err)?;
+            let mut rows = statement.query([]).map_err(Self::storage_err)?;
 
-            while let Some(row) = rows.next().unwrap() {
-                let first_txid: String = row.get(0).unwrap();
-                let first_vout: u32 = row.get(1).unwrap();
-                let events_json: String = row.get(2).unwrap();
-                let events: Vec<NameTokenEvent> = serde_json::from_str(&events_json).unwrap();
+            while let Some(row) = rows.next().map_err(Self::storage_err)? {
+                let first_txid: String = row.get(0).map_err(Self::storage_err)?;
+                let first_vout: u32 = row.get(1).map_err(Self::storage_err)?;
+                let events_json: String = row.get(2).map_err(Self::storage_err)?;
+                let events: Vec<NameTokenEvent> = serde_json::from_str(&events_json).map_err(|e| {
+                    NameTokenRepositoryError::CorruptedState(format!("invalid events_json: {e}"))
+                })?;
 
                 if let Some(last_event) = events.last() {
                     if last_event.position().block_id() == block_id {
@@ -254,37 +294,11 @@ impl NameTokenRepository for SqliteNameTokenRepository {
                     "DELETE FROM name_tokens WHERE first_txid = ?1 AND first_vout = ?2",
                     rusqlite::params![txid, vout],
                 )
-                .unwrap();
+                .map_err(Self::storage_err)?;
         }
 
         for updated_token in updated_name_tokens {
-            let events_json = serde_json::to_string(updated_token.events())
-                .expect("Failed to serialize events");
-
-            transaction
-                .execute(
-                    "INSERT INTO name_tokens (
-                        first_txid,
-                        first_vout,
-                        label_hex,
-                        events_json,
-                        last_txid,
-                        last_vout
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                    ON CONFLICT(first_txid, first_vout) DO UPDATE SET
-                        events_json=excluded.events_json,
-                        last_txid=excluded.last_txid,
-                        last_vout=excluded.last_vout",
-                    rusqlite::params![
-                        updated_token.first_position().txid().to_string(),
-                        updated_token.first_position().vout(),
-                        updated_token.label().as_ref().to_vec().to_hex_string(Case::Lower),
-                        events_json,
-                        updated_token.last_position().txid().to_string(),
-                        updated_token.last_position().vout(),
-                    ],
-                )
-                .expect("Failed to upsert name token");
+            Self::upsert_name_token(&transaction, updated_token)?;
         }
 
         let hash_str = block_id.hash.to_string();
@@ -293,25 +307,27 @@ impl NameTokenRepository for SqliteNameTokenRepository {
                 "DELETE FROM chain_checkpoints WHERE height = ?1 AND blockhash = ?2",
                 rusqlite::params![block_id.height, hash_str],
             )
-            .expect("Failed to undo chain checkpoint");
+            .map_err(Self::storage_err)?;
 
-        transaction.commit().expect("Failed to commit undo");
+        transaction.commit().map_err(Self::storage_err)
     }
 
-    async fn get_chain(&self) -> Vec<BlockId> {
-        let connection = self.connection.lock().unwrap();
+    fn get_chain(&self) -> Result<Vec<BlockId>, NameTokenRepositoryError> {
+        let connection = self.lock_connection()?;
         let mut statement = connection
             .prepare("SELECT height, blockhash FROM chain_checkpoints ORDER BY height ASC")
-            .unwrap();
-        let mut rows = statement.query([]).unwrap();
+            .map_err(Self::storage_err)?;
+        let mut rows = statement.query([]).map_err(Self::storage_err)?;
         let mut chain = Vec::new();
-        while let Some(row) = rows.next().unwrap() {
-            let height: u32 = row.get(0).unwrap();
-            let blockhash_str: String = row.get(1).unwrap();
-            let hash = BlockHash::from_str(&blockhash_str).unwrap();
+        while let Some(row) = rows.next().map_err(Self::storage_err)? {
+            let height: u32 = row.get(0).map_err(Self::storage_err)?;
+            let blockhash_str: String = row.get(1).map_err(Self::storage_err)?;
+            let hash = BlockHash::from_str(&blockhash_str).map_err(|e| {
+                NameTokenRepositoryError::CorruptedState(format!("invalid blockhash `{blockhash_str}`: {e}"))
+            })?;
             chain.push(BlockId { height, hash });
         }
-        chain
+        Ok(chain)
     }
 }
 
@@ -352,18 +368,18 @@ mod test_sqlite_name_token_repository {
         let _ = std::fs::remove_dir_all(root_dir);
     }
 
-    #[tokio::test]
-    async fn save_block_updates_upserts_checkpoint_at_same_height() {
+    #[test]
+    fn save_block_updates_upserts_checkpoint_at_same_height() {
         let repository = SqliteNameTokenRepository::in_memory().unwrap();
         let first_hash = BlockHash::from_byte_array([1; 32]);
         let replacement_hash = BlockHash::from_byte_array([2; 32]);
 
-        repository.save_block_updates(first_hash, 1, &[]).await;
+        repository.save_block_updates(first_hash, 1, &[]).unwrap();
         repository
             .save_block_updates(replacement_hash, 1, &[])
-            .await;
+            .unwrap();
 
-        let chain = repository.get_chain().await;
+        let chain = repository.get_chain().unwrap();
         assert_eq!(
             chain,
             vec![BlockId {
@@ -392,8 +408,8 @@ mod test_sqlite_name_token_repository {
             .any(|name| name == "idx_name_tokens_last_outpoint"));
     }
 
-    #[tokio::test]
-    async fn deserializes_pre_existing_events_json_integer_array_format() {
+    #[test]
+    fn deserializes_pre_existing_events_json_integer_array_format() {
         let legacy_events_json = r#"[{"Minted":{"position":{"block_id":{"height":1,"hash":"0000000000000000000000000000000000000000000000000000000000000000"},"blockindex":0,"outpoint":"0000000000000000000000000000000000000000000000000000000000000000:0"},"inscription":{"label":[97,108,105,99,101],"sections":[{"protocol":[100,110,115,45,110,111,115,116,114],"arguments":[[1,2,3,4]]}]}}}]"#;
 
         let events: Vec<NameTokenEvent> = serde_json::from_str(legacy_events_json)
@@ -404,9 +420,30 @@ mod test_sqlite_name_token_repository {
         let repository = SqliteNameTokenRepository::in_memory().unwrap();
         repository
             .save_block_updates(BlockHash::all_zeros(), 1, &[token.clone()])
-            .await;
+            .unwrap();
 
-        let loaded = repository.get_name_tokens_by_label(&label).await;
+        let loaded = repository.get_name_tokens_by_label(&label).unwrap();
         assert_eq!(loaded, vec![token]);
+    }
+
+    #[test]
+    fn returns_corrupted_state_for_malformed_persisted_row() {
+        let repository = SqliteNameTokenRepository::in_memory().unwrap();
+        {
+            let connection = repository.connection.lock().unwrap();
+            connection
+                .execute(
+                    "INSERT INTO name_tokens (first_txid, first_vout, label_hex, events_json, last_txid, last_vout)
+                     VALUES (?1, 0, 'zzzz', '[]', ?1, 0)",
+                    rusqlite::params![bitcoin::Txid::all_zeros().to_string()],
+                )
+                .unwrap();
+        }
+        let label = Label::try_from(b"alice".as_slice()).unwrap();
+        let err = repository
+            .get_name_token_by_outpoint(OutPoint::new(bitcoin::Txid::all_zeros(), 0))
+            .unwrap_err();
+        assert!(matches!(err, NameTokenRepositoryError::CorruptedState(_)));
+        let _ = label;
     }
 }

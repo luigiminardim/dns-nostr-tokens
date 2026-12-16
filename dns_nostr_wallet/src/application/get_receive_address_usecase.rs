@@ -2,7 +2,6 @@ use crate::domain::blockchain_port::{BlockchainError, BlockchainPort};
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bdk_wallet::AddressInfo;
 use bitcoin::Network;
 use std::fmt;
@@ -14,7 +13,6 @@ pub struct GetReceiveAddressUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +23,6 @@ pub enum GetReceiveAddressUsecaseError {
         stored: Network,
     },
     Blockchain(BlockchainError),
-    Sync(SyncServiceError),
     Wallet(String),
 }
 
@@ -34,13 +31,11 @@ impl GetReceiveAddressUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -56,7 +51,7 @@ impl GetReceiveAddressUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         let info = wallet.reveal_next_bitcoin_address();
         self.repository.save(&mut wallet)?;
         Ok(info)
@@ -66,12 +61,6 @@ impl GetReceiveAddressUsecase {
 impl From<BlockchainError> for GetReceiveAddressUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
-    }
-}
-
-impl From<SyncServiceError> for GetReceiveAddressUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
     }
 }
 
@@ -93,7 +82,6 @@ impl fmt::Display for GetReceiveAddressUsecaseError {
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
-            Self::Sync(error) => write!(formatter, "{error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
         }
     }
@@ -134,7 +122,6 @@ mod test_get_receive_address_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let first = use_case.execute().unwrap();
@@ -161,8 +148,7 @@ mod test_get_receive_address_usecase {
                 network,
                 repository,
                 Arc::new(FakeBlockchain::new()),
-                Arc::new(SyncService),
-            )
+                )
             .execute()
             .unwrap();
             assert_eq!(info.index, 0);
@@ -185,7 +171,6 @@ mod test_get_receive_address_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap_err();
@@ -209,14 +194,13 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             blockchain,
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap_err();
         assert_eq!(
             err,
-            GetReceiveAddressUsecaseError::Sync(SyncServiceError::Blockchain(
-                BlockchainError::Rpc("rpc unavailable".into())
+            GetReceiveAddressUsecaseError::Blockchain(
+                BlockchainError::Rpc("rpc unavailable".into()
             ))
         );
 
@@ -224,7 +208,6 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
-            Arc::new(SyncService),
         )
         .execute()
         .unwrap();
@@ -240,7 +223,6 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
-            Arc::new(SyncService),
         )
         .execute();
         assert_eq!(result, Err(GetReceiveAddressUsecaseError::WalletNotFound));

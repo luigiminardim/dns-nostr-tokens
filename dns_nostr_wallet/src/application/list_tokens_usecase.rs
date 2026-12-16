@@ -1,9 +1,8 @@
-use crate::domain::blockchain_port::BlockchainPort;
+use crate::domain::blockchain_port::{BlockchainError, BlockchainPort};
 use crate::domain::name_token_output::OwnedNameToken;
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use crate::domain::sync_service::{SyncService, SyncServiceError};
 use bitcoin::Network;
 use std::fmt;
 use std::sync::Arc;
@@ -14,7 +13,6 @@ pub struct ListTokensUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
-    sync_service: Arc<SyncService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +22,7 @@ pub enum ListTokensUsecaseError {
         configured: Network,
         stored: Network,
     },
-    Sync(SyncServiceError),
+    Blockchain(BlockchainError),
     Wallet(String),
 }
 
@@ -33,13 +31,11 @@ impl ListTokensUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        sync_service: Arc<SyncService>,
-    ) -> Self {
+        ) -> Self {
         Self {
             network,
             repository,
             blockchain,
-            sync_service,
         }
     }
 
@@ -55,10 +51,12 @@ impl ListTokensUsecase {
             });
         }
 
-        self.sync_service.sync(&mut wallet, &*self.blockchain)?;
+        self.blockchain.sync(&mut wallet)?;
         self.repository.save(&mut wallet)?;
 
-        Ok(wallet.active_tokens())
+        Ok(wallet
+            .active_tokens()
+            .map_err(|error| ListTokensUsecaseError::Wallet(error.to_string()))?)
     }
 }
 
@@ -68,9 +66,9 @@ impl From<WalletRepositoryError> for ListTokensUsecaseError {
     }
 }
 
-impl From<SyncServiceError> for ListTokensUsecaseError {
-    fn from(error: SyncServiceError) -> Self {
-        Self::Sync(error)
+impl From<BlockchainError> for ListTokensUsecaseError {
+    fn from(error: BlockchainError) -> Self {
+        Self::Blockchain(error)
     }
 }
 
@@ -85,7 +83,7 @@ impl fmt::Display for ListTokensUsecaseError {
                 formatter,
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
-            Self::Sync(error) => write!(formatter, "{error}"),
+            Self::Blockchain(error) => write!(formatter, "{error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
         }
     }
@@ -180,7 +178,6 @@ mod test_list_tokens_usecase {
             Network::Regtest,
             missing_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
         assert_eq!(uc.execute().unwrap_err(), ListTokensUsecaseError::WalletNotFound);
         assert_eq!(blockchain.sync_calls(), 0);
@@ -190,7 +187,6 @@ mod test_list_tokens_usecase {
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
         assert_eq!(
             mismatch_uc.execute().unwrap_err(),
@@ -205,7 +201,6 @@ mod test_list_tokens_usecase {
             Network::Regtest,
             Arc::new(CorruptedRepository),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
         assert!(matches!(
             corrupted_uc.execute().unwrap_err(),
@@ -223,11 +218,10 @@ mod test_list_tokens_usecase {
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
         assert!(matches!(
             uc.execute().unwrap_err(),
-            ListTokensUsecaseError::Sync(_)
+            ListTokensUsecaseError::Blockchain(_)
         ));
 
         blockchain.set_sync_hook(|_| Ok(()));
@@ -242,7 +236,6 @@ mod test_list_tokens_usecase {
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
-            Arc::new(SyncService),
         );
 
         let mnemonic = Mnemonic::parse(MNEMONIC).unwrap();
@@ -346,6 +339,6 @@ mod test_list_tokens_usecase {
         );
 
         let reloaded = repo.load().unwrap().unwrap();
-        assert_eq!(reloaded.active_tokens(), after_spend);
+        assert_eq!(reloaded.active_tokens().unwrap(), after_spend);
     }
 }
