@@ -58,7 +58,7 @@ Seed management, BIP 84 blockchain sync, receive addresses, balance queries, Bit
 are in [`docs/domain.md`](docs/domain.md) and [`dns_nostr_wallet/README.md`](dns_nostr_wallet/README.md).
 
 ```bash
-cargo run -p dns_nostr_wallet -- wallet create                     # new 12-word BIP39 seed (tip-anchored)
+cargo run -p dns_nostr_wallet -- wallet create                     # new 12-word BIP39 seed (syncs from height 0)
 cargo run -p dns_nostr_wallet -- wallet import <WORDS...>          # or pipe the phrase via stdin (scans from height 0)
 cargo run -p dns_nostr_wallet -- wallet address                    # next BIP 84 receive address
 cargo run -p dns_nostr_wallet -- wallet balance                    # spendable balance in BTC

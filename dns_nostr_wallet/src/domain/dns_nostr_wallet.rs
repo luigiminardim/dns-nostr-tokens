@@ -1,13 +1,9 @@
 use crate::domain::name_token_output::{
     ActiveTokenStatus, NameTokenOutput, OwnedNameToken, StagedTokenChanges, TokenOutputStatus,
-    TokenValidityStatus,
 };
 use crate::domain::key_derivation_policy::{KeyDerivationError, KeyDerivationPolicy};
-use crate::domain::staged_name_token_repository::{
-    StagedGlobalTokenChanges, StagedNameTokenRepository,
-};
 use crate::domain::zone_file::ZoneFile;
-use name_token::{NameToken, NameTokenService, NameTokenServiceError};
+use name_token::NameToken;
 use bdk_wallet::chain::{BlockId, ChainPosition, CheckPoint, Merge};
 use bdk_wallet::error::CreateTxError;
 use bdk_wallet::{AddressInfo, ChangeSet, KeychainKind, SignOptions, TxOrdering};
@@ -48,7 +44,6 @@ pub enum WalletError {
         label: Label,
         root_outpoint: OutPoint,
     },
-    GlobalTokenIndex(NameTokenServiceError),
     KeyDerivation(KeyDerivationError),
     InscriptionScript(InscriptionScriptError),
     MintLayout(MintTransactionError),
@@ -125,9 +120,6 @@ impl fmt::Display for WalletError {
                 formatter,
                 "this wallet does not hold the confirmed global valid root token for label `{label}` (global root outpoint: {root_outpoint})"
             ),
-            Self::GlobalTokenIndex(error) => {
-                write!(formatter, "global Name-Token index error: {error}")
-            }
             Self::KeyDerivation(error) => write!(formatter, "key derivation error: {error}"),
             Self::InscriptionScript(error) => {
                 write!(formatter, "invalid inscription script: {error}")
@@ -254,21 +246,9 @@ pub struct DnsNostrWallet {
     next_token_derivation_index: u32,
     staged_token_changes: StagedTokenChanges,
     token_script_lookahead: Option<TokenScriptLookahead>,
-    global_token_repository: StagedNameTokenRepository,
-    global_name_token_service: NameTokenService,
 }
 
 impl DnsNostrWallet {
-    fn local_chain_checkpoints(bdk_wallet: &bdk_wallet::Wallet) -> Vec<BlockId> {
-        let mut checkpoints: Vec<BlockId> = bdk_wallet
-            .local_chain()
-            .iter_checkpoints()
-            .map(|cp| cp.block_id())
-            .collect();
-        checkpoints.sort_by_key(|cp| cp.height);
-        checkpoints
-    }
-
     /// Initializes a new in-memory wallet with BIP 84 descriptors from `KeyDerivationPolicy`,
     /// staging the initial creation `ChangeSet` inside `bdk_wallet`.
     pub fn new(mnemonic: &Mnemonic, network: Network) -> Result<Self, WalletError> {
@@ -284,12 +264,6 @@ impl DnsNostrWallet {
         .create_wallet_no_persist()
         .map_err(|error| WalletError::BdkCreate(error.to_string()))?;
 
-        let checkpoints = Self::local_chain_checkpoints(&bdk_wallet);
-        let global_token_repository = StagedNameTokenRepository::new(checkpoints, Vec::new());
-        let global_name_token_service =
-            NameTokenService::new(Box::new(global_token_repository.clone()))
-                .map_err(WalletError::GlobalTokenIndex)?;
-
         Ok(Self {
             bdk_wallet,
             master_key,
@@ -297,19 +271,16 @@ impl DnsNostrWallet {
             next_token_derivation_index: 0,
             staged_token_changes: StagedTokenChanges::default(),
             token_script_lookahead: None,
-            global_token_repository,
-            global_name_token_service,
         })
     }
 
     /// Reconstructs a wallet entity from a persisted BDK wallet, `master_key`,
-    /// owned `token_outputs`, `next_token_derivation_index`, and `global_name_tokens`.
+    /// owned `token_outputs`, and `next_token_derivation_index`.
     pub fn from_loaded(
         bdk_wallet: bdk_wallet::Wallet,
         master_key: Xpriv,
         token_outputs: Vec<NameTokenOutput>,
         next_token_derivation_index: u32,
-        global_name_tokens: Vec<NameToken>,
     ) -> Result<Self, WalletError> {
         let clamped_next_index = token_outputs
             .iter()
@@ -318,13 +289,6 @@ impl DnsNostrWallet {
             .unwrap_or(0)
             .max(next_token_derivation_index);
 
-        let checkpoints = Self::local_chain_checkpoints(&bdk_wallet);
-        let global_token_repository =
-            StagedNameTokenRepository::new(checkpoints, global_name_tokens);
-        let global_name_token_service =
-            NameTokenService::new(Box::new(global_token_repository.clone()))
-                .map_err(WalletError::GlobalTokenIndex)?;
-
         Ok(Self {
             bdk_wallet,
             master_key,
@@ -332,8 +296,6 @@ impl DnsNostrWallet {
             next_token_derivation_index: clamped_next_index,
             staged_token_changes: StagedTokenChanges::default(),
             token_script_lookahead: None,
-            global_token_repository,
-            global_name_token_service,
         })
     }
 
@@ -359,7 +321,7 @@ impl DnsNostrWallet {
 
     /// Returns all active (`Pending` and `Confirmed`) owned Name-Tokens sorted deterministically
     /// by `(derivation_index, outpoint.txid.to_string(), outpoint.vout)`.
-    pub fn active_tokens(&self) -> Result<Vec<OwnedNameToken>, WalletError> {
+    pub fn active_tokens(&self) -> Vec<OwnedNameToken> {
         let tip_height = self.bdk_wallet.latest_checkpoint().height();
         let mut entries: Vec<(u32, String, u32, OwnedNameToken)> = Vec::new();
         for output in &self.token_outputs {
@@ -372,30 +334,16 @@ impl DnsNostrWallet {
             let nostr_pubkey = DnsNostrToken::try_from_inscription(&inscription)
                 .ok()
                 .map(|token| token.nostr_pubkey);
-            let (status, validity) = match output.status {
-                TokenOutputStatus::Pending => {
-                    (ActiveTokenStatus::Pending, TokenValidityStatus::Pending)
-                }
+            let status = match output.status {
+                TokenOutputStatus::Pending => ActiveTokenStatus::Pending,
                 TokenOutputStatus::Confirmed { block_id, .. } => {
                     let confirmations = tip_height
                         .checked_sub(block_id.height)
                         .map_or(0, |delta| delta.saturating_add(1));
-                    let root = self
-                        .global_name_token_service
-                        .get_name_token(inscription.label.as_bytes())
-                        .map_err(WalletError::GlobalTokenIndex)?;
-                    let validity = if root.is_some_and(|r| r.last_outpoint() == output.outpoint) {
-                        TokenValidityStatus::Valid
-                    } else {
-                        TokenValidityStatus::NonRoot
-                    };
-                    (
-                        ActiveTokenStatus::Confirmed {
-                            block_height: block_id.height,
-                            confirmations,
-                        },
-                        validity,
-                    )
+                    ActiveTokenStatus::Confirmed {
+                        block_height: block_id.height,
+                        confirmations,
+                    }
                 }
                 TokenOutputStatus::Spent { .. } | TokenOutputStatus::Evicted { .. } => {
                     continue;
@@ -409,7 +357,6 @@ impl DnsNostrWallet {
                     label: inscription.label,
                     outpoint: output.outpoint,
                     status,
-                    validity,
                     nostr_pubkey,
                 },
             ));
@@ -422,7 +369,7 @@ impl DnsNostrWallet {
                 .then_with(|| left.2.cmp(&right.2))
         });
 
-        Ok(entries.into_iter().map(|(_, _, _, token)| token).collect())
+        entries.into_iter().map(|(_, _, _, token)| token).collect()
     }
 
     /// Returns the next monotonic derivation index on chain `m/44'/coin'/0'/0x6E616D65/i`.
@@ -437,11 +384,12 @@ impl DnsNostrWallet {
         &self,
         label: &Label,
         zone_file: &ZoneFile,
+        global_root: Option<&NameToken>,
     ) -> Result<nostr_sdk::Event, WalletError> {
         let nostr_keys = KeyDerivationPolicy::nostr_key(&self.master_key, label)?;
         let expected_pubkey = nostr_keys.public_key();
 
-        if let Some(root) = self.global_name_token(label)? {
+        if let Some(root) = global_root {
             let root_outpoint = root.last_outpoint();
             let Some(root_output) = self.token_outputs.iter().find(|output| {
                 matches!(output.status, TokenOutputStatus::Confirmed { .. })
@@ -506,13 +454,6 @@ impl DnsNostrWallet {
         Err(WalletError::TokenNotFound(label.clone()))
     }
 
-    /// Returns the confirmed global valid root `NameToken` for `label`, if any.
-    pub fn global_name_token(&self, label: &Label) -> Result<Option<NameToken>, WalletError> {
-        self.global_name_token_service
-            .get_name_token(label.as_bytes())
-            .map_err(WalletError::GlobalTokenIndex)
-    }
-
     /// Returns `true` if any `Pending` local Token UTXO carries `label`.
     pub fn has_pending_token_for_label(&self, label: &Label) -> bool {
         self.token_outputs
@@ -560,7 +501,7 @@ impl DnsNostrWallet {
 
     /// Applies a confirmed block connected to `connected_to` at `height`, reconciling
     /// reorged Token UTXOs against `local_chain()`, discovering wallet Token UTXOs via
-    /// gap-limit lookahead, marking spent Token UTXOs, and updating global Name-Token state.
+    /// gap-limit lookahead, and marking spent Token UTXOs.
     pub fn apply_block_connected_to(
         &mut self,
         block: &Block,
@@ -579,9 +520,6 @@ impl DnsNostrWallet {
         self.reconcile_token_outputs_with_local_chain();
         self.discover_block_token_outputs(block, block_id)?;
         self.mark_block_spent_token_outputs(block, block_id);
-        self.global_name_token_service
-            .apply_block_connected_to(block, height, connected_to)
-            .map_err(WalletError::GlobalTokenIndex)?;
         Ok(())
     }
 
@@ -825,9 +763,10 @@ impl DnsNostrWallet {
     pub fn build_and_sign_mint_transaction(
         &mut self,
         label: Label,
+        global_root: Option<&NameToken>,
         fee_rate: FeeRate,
     ) -> Result<PreparedMint, WalletError> {
-        if let Some(root) = self.global_name_token(&label)? {
+        if let Some(root) = global_root {
             return Err(WalletError::LabelAlreadyRegistered {
                 label,
                 root_outpoint: root.last_outpoint(),
@@ -912,17 +851,12 @@ impl DnsNostrWallet {
         self.sign_and_extract_psbt(psbt)
     }
 
-    /// Returns `true` if BDK's staged `ChangeSet`, staged token mutations, or staged global
-    /// Name-Token mutations are non-empty.
+    /// Returns `true` if BDK's staged `ChangeSet` or staged token mutations are non-empty.
     pub fn has_staged_changes(&self) -> bool {
         self.bdk_wallet
             .staged()
             .is_some_and(|changeset| !changeset.is_empty())
             || !self.staged_token_changes.is_empty()
-            || self
-                .global_token_repository
-                .has_staged_changes()
-                .unwrap_or(true)
     }
 
     /// Returns an immutable reference to pending token-table mutations.
@@ -930,18 +864,10 @@ impl DnsNostrWallet {
         &self.staged_token_changes
     }
 
-    /// Returns pending global Name-Token mutations for atomic persistence.
-    pub fn staged_global_token_changes(&self) -> Result<StagedGlobalTokenChanges, WalletError> {
-        self.global_token_repository
-            .staged_changes()
-            .map_err(|err| WalletError::GlobalTokenIndex(NameTokenServiceError::Repository(err)))
-    }
-
-    /// Clears all staged mutations across BDK, owned token outputs, and global Name-Tokens.
+    /// Clears all staged mutations across BDK and owned token outputs.
     pub fn clear_staged_changes(&mut self) {
         self.bdk_wallet.take_staged();
         self.staged_token_changes = StagedTokenChanges::default();
-        let _ = self.global_token_repository.clear_staged_changes();
     }
 
     /// Returns an immutable reference to the staged `ChangeSet`, if any, without draining it.
@@ -1232,7 +1158,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Pending,
         };
         let mut reloaded =
-            DnsNostrWallet::from_loaded(loaded_bdk, master_key, vec![existing_token], 2, vec![])
+            DnsNostrWallet::from_loaded(loaded_bdk, master_key, vec![existing_token], 2)
                 .unwrap();
 
         assert_eq!(reloaded.next_token_derivation_index(), 5);
@@ -1348,7 +1274,7 @@ mod test_dns_nostr_wallet {
 
         let alice = Label::new("alice").unwrap();
         let prepared_alice = wallet
-            .build_and_sign_mint_transaction(alice.clone(), fee_rate)
+            .build_and_sign_mint_transaction(alice.clone(), None, fee_rate)
             .unwrap();
 
         // Building does not advance next_token_derivation_index before record_broadcasted_mint.
@@ -1384,7 +1310,7 @@ mod test_dns_nostr_wallet {
         // Second sequential mint advances derivation index to 1 and spends trusted_pending change.
         let bob = Label::new("bob").unwrap();
         let prepared_bob = wallet
-            .build_and_sign_mint_transaction(bob.clone(), fee_rate)
+            .build_and_sign_mint_transaction(bob.clone(), None, fee_rate)
             .unwrap();
         assert_eq!(prepared_bob.token_output.derivation_index, 1);
         assert_eq!(
@@ -1414,7 +1340,7 @@ mod test_dns_nostr_wallet {
         let fee_rate = FeeRate::from_sat_per_kwu(250);
 
         let prepared = wallet
-            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), fee_rate)
+            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), None, fee_rate)
             .unwrap();
         assert_eq!(prepared.transaction.output.len(), 1);
         assert!(DnsNostrToken::try_from_txout(&prepared.transaction.output[0]).is_some());
@@ -1427,13 +1353,13 @@ mod test_dns_nostr_wallet {
         let alice = Label::new("alice").unwrap();
 
         let prepared = wallet
-            .build_and_sign_mint_transaction(alice.clone(), fee_rate)
+            .build_and_sign_mint_transaction(alice.clone(), None, fee_rate)
             .unwrap();
         let txid = prepared.transaction.compute_txid();
         wallet.record_broadcasted_mint(prepared, 1_700_000_100);
 
         let err = wallet
-            .build_and_sign_mint_transaction(alice.clone(), fee_rate)
+            .build_and_sign_mint_transaction(alice.clone(), None, fee_rate)
             .unwrap_err();
         assert_eq!(err, WalletError::LabelAlreadyPending(alice.clone()));
 
@@ -1441,7 +1367,7 @@ mod test_dns_nostr_wallet {
         assert!(!wallet.has_pending_token_for_label(&alice));
 
         let remint = wallet
-            .build_and_sign_mint_transaction(alice.clone(), fee_rate)
+            .build_and_sign_mint_transaction(alice.clone(), None, fee_rate)
             .unwrap();
         assert_eq!(remint.token_output.derivation_index, 1);
     }
@@ -1453,7 +1379,7 @@ mod test_dns_nostr_wallet {
 
         // Mint alice spending the funded UTXO.
         let prepared = wallet
-            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), fee_rate)
+            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), None, fee_rate)
             .unwrap();
         let mint_txid = prepared.transaction.compute_txid();
         let funded_outpoint = prepared.transaction.input[0].previous_output;
@@ -1488,7 +1414,7 @@ mod test_dns_nostr_wallet {
         let fee_rate = FeeRate::from_sat_per_kwu(250);
 
         let prepared = wallet
-            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), fee_rate)
+            .build_and_sign_mint_transaction(Label::new("alice").unwrap(), None, fee_rate)
             .unwrap();
         let mint_tx = prepared.transaction.clone();
         let mint_txid = mint_tx.compute_txid();
@@ -1643,9 +1569,10 @@ mod test_dns_nostr_wallet {
 
         assert_eq!(wallet.token_outputs().len(), 3);
         assert_eq!(wallet.next_token_derivation_index(), 21);
-        assert!(wallet.global_name_token(&Label::new("zero").unwrap()).unwrap().is_some());
-        assert!(wallet.global_name_token(&Label::new("nineteen").unwrap()).unwrap().is_some());
-        assert!(wallet.global_name_token(&Label::new("twenty").unwrap()).unwrap().is_some());
+        let active = wallet.active_tokens();
+        assert!(active.iter().any(|t| t.label.as_bytes() == b"zero"));
+        assert!(active.iter().any(|t| t.label.as_bytes() == b"nineteen"));
+        assert!(active.iter().any(|t| t.label.as_bytes() == b"twenty"));
     }
 
     #[test]
@@ -1711,7 +1638,10 @@ mod test_dns_nostr_wallet {
         assert_eq!(wallet.token_outputs()[0].outpoint.txid, valid_tx.compute_txid());
         assert_eq!(wallet.token_outputs()[0].derivation_index, 1);
         assert!(!wallet.has_pending_token_for_label(&Label::new("forged").unwrap()));
-        assert!(wallet.global_name_token(&Label::new("valid").unwrap()).unwrap().is_some());
+        assert!(wallet
+            .active_tokens()
+            .iter()
+            .any(|t| t.label.as_bytes() == b"valid"));
     }
 
     #[test]
@@ -1727,7 +1657,10 @@ mod test_dns_nostr_wallet {
 
         assert_eq!(wallet.token_outputs().len(), 1);
         assert_eq!(wallet.next_token_derivation_index(), 1);
-        assert!(wallet.global_name_token(&Label::new("alice").unwrap()).unwrap().is_some());
+        assert!(wallet
+            .active_tokens()
+            .iter()
+            .any(|t| t.label.as_bytes() == b"alice"));
     }
 
     #[test]
@@ -1917,6 +1850,7 @@ mod test_dns_nostr_wallet {
         let prepared = wallet
             .build_and_sign_mint_transaction(
                 Label::new("alice").unwrap(),
+                None,
                 FeeRate::from_sat_per_kwu(250),
             )
             .unwrap();
@@ -1943,33 +1877,62 @@ mod test_dns_nostr_wallet {
         );
     }
 
+    fn make_global_root(tx: &Transaction, block_id: BlockId, blockindex: usize) -> NameToken {
+        use name_token::{NameTokenEvent, Position};
+        let inscription = Inscription::from_txout(&tx.output[0]).unwrap();
+        let position = Position::new(
+            block_id,
+            blockindex,
+            OutPoint {
+                txid: tx.compute_txid(),
+                vout: 0,
+            },
+        );
+        NameToken::new(
+            inscription.label.clone(),
+            vec![NameTokenEvent::Minted {
+                position,
+                inscription,
+            }],
+        )
+    }
+
     #[test]
-    fn has_active_token_for_label_returns_false_for_spent_and_evicted() {
-        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
-        let genesis = wallet.latest_checkpoint().block_id();
+    fn build_and_sign_mint_rejects_global_root_and_pending_check_ignores_confirmed_spent_evicted() {
+        let (mut wallet, tip1) = funded_regtest_wallet(Amount::from_btc(1.0).unwrap());
         let pubkey = nostr_sdk::Keys::generate().public_key();
         let alice = Label::new("alice").unwrap();
+        let fee_rate = FeeRate::from_sat_per_kwu(250);
 
         let tx_a = make_token_tx(Network::Regtest, "alice", pubkey, 0, 1);
         let out_a = OutPoint {
             txid: tx_a.compute_txid(),
             vout: 0,
         };
-        let block1 = make_block(genesis.hash, 1, vec![tx_a]);
-        wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
-        assert!(wallet.global_name_token(&alice).unwrap().is_some());
+        let block2 = make_block(tip1.hash, 2, vec![tx_a.clone()]);
+        let block2_id = BlockId {
+            height: 2,
+            hash: block2.block_hash(),
+        };
+        let global_root = make_global_root(&tx_a, block2_id, 0);
 
-        let tip1 = wallet.latest_checkpoint().block_id();
-        let block2 = make_block(tip1.hash, 2, vec![make_spend_tx(out_a)]);
+        let err = wallet
+            .build_and_sign_mint_transaction(alice.clone(), Some(&global_root), fee_rate)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            WalletError::LabelAlreadyRegistered {
+                label: alice.clone(),
+                root_outpoint: out_a,
+            }
+        );
+
         wallet.apply_block_connected_to(&block2, 2, tip1).unwrap();
-        assert!(wallet.global_name_token(&alice).unwrap().is_none());
+        assert!(!wallet.has_pending_token_for_label(&alice));
 
-        let alt_block1 = make_block(genesis.hash, 99, vec![]);
-        wallet
-            .apply_block_connected_to(&alt_block1, 1, genesis)
-            .unwrap();
-        wallet.apply_evicted_txs(vec![(out_a.txid, 1_700_000_300)]);
-        assert!(wallet.global_name_token(&alice).unwrap().is_none());
+        let block3 = make_block(block2_id.hash, 3, vec![make_spend_tx(out_a)]);
+        wallet.apply_block_connected_to(&block3, 3, block2_id).unwrap();
+        assert!(!wallet.has_pending_token_for_label(&alice));
     }
 
     #[test]
@@ -1985,10 +1948,17 @@ mod test_dns_nostr_wallet {
         .unwrap();
 
         let tx = make_token_tx(Network::Regtest, "alice", alice_pubkey, 0, 1);
-        let block1 = make_block(genesis.hash, 1, vec![tx]);
+        let block1 = make_block(genesis.hash, 1, vec![tx.clone()]);
+        let block1_id = BlockId {
+            height: 1,
+            hash: block1.block_hash(),
+        };
         wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
+        let global_root = make_global_root(&tx, block1_id, 0);
 
-        let event = wallet.sign_dns_zone_event(&alice, &zone).unwrap();
+        let event = wallet
+            .sign_dns_zone_event(&alice, &zone, Some(&global_root))
+            .unwrap();
         assert!(event.verify().is_ok());
     }
 
@@ -2008,10 +1978,17 @@ mod test_dns_nostr_wallet {
         // Foreign output appears first, matching output second.
         let tx_foreign = make_token_tx(Network::Regtest, "alice", foreign_pubkey, 0, 1);
         let tx_owned = make_token_tx(Network::Regtest, "alice", alice_pubkey, 1, 2);
-        let block1 = make_block(genesis.hash, 1, vec![tx_foreign, tx_owned]);
+        let block1 = make_block(genesis.hash, 1, vec![tx_foreign.clone(), tx_owned]);
+        let block1_id = BlockId {
+            height: 1,
+            hash: block1.block_hash(),
+        };
         wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
+        let global_root = make_global_root(&tx_foreign, block1_id, 0);
 
-        let err = wallet.sign_dns_zone_event(&alice, &zone).unwrap_err();
+        let err = wallet
+            .sign_dns_zone_event(&alice, &zone, Some(&global_root))
+            .unwrap_err();
         assert!(matches!(err, WalletError::TokenPubkeyMismatch { .. }));
     }
 
@@ -2030,7 +2007,7 @@ mod test_dns_nostr_wallet {
 
         // 1. TokenNotFound
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
             WalletError::TokenNotFound(alice.clone())
         );
 
@@ -2046,7 +2023,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Evicted { evicted_at: 100 },
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
             WalletError::TokenEvicted(alice.clone())
         );
 
@@ -2066,7 +2043,7 @@ mod test_dns_nostr_wallet {
             },
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
             WalletError::TokenSpent(alice.clone())
         );
 
@@ -2082,7 +2059,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Pending,
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
             WalletError::TokenPendingConfirmation(alice.clone())
         );
 
@@ -2108,11 +2085,11 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Pending,
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
+            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
             WalletError::TokenMissingDnsNostrSection(alice.clone())
         );
 
-        // 6. Confirmed mismatch > Active missing dns-nostr section
+        // 6. Confirmed mismatch when global_root points to foreign output
         let tx_foreign = make_token_tx(Network::Regtest, "alice", foreign_pubkey, 3, 4);
         wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
@@ -2126,12 +2103,18 @@ mod test_dns_nostr_wallet {
                 blockindex: 0,
             },
         });
+        let foreign_root = make_global_root(&tx_foreign, genesis, 0);
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
-            WalletError::TokenMissingDnsNostrSection(alice.clone())
+            wallet
+                .sign_dns_zone_event(&alice, &zone, Some(&foreign_root))
+                .unwrap_err(),
+            WalletError::TokenPubkeyMismatch {
+                label: alice.clone(),
+                expected: PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap(),
+            }
         );
 
-        // 7. Confirmed matching > Confirmed mismatch & missing dns-nostr section
+        // 7. Confirmed matching when global_root points to matching output
         let tx_matching = make_token_tx(Network::Regtest, "alice", alice_pubkey, 5, 6);
         wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
@@ -2145,10 +2128,10 @@ mod test_dns_nostr_wallet {
                 blockindex: 0,
             },
         });
-        assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone).unwrap_err(),
-            WalletError::TokenMissingDnsNostrSection(alice.clone())
-        );
+        let matching_root = make_global_root(&tx_matching, genesis, 0);
+        assert!(wallet
+            .sign_dns_zone_event(&alice, &zone, Some(&matching_root))
+            .is_ok());
     }
 
     fn make_generic_token_tx(
@@ -2249,7 +2232,7 @@ mod test_dns_nostr_wallet {
             .apply_block_connected_to(&block, 1, genesis_id)
             .unwrap();
 
-        let active = wallet.active_tokens().unwrap();
+        let active = wallet.active_tokens();
         assert_eq!(active.len(), 4);
         assert_eq!(active[0].label.as_bytes(), b"nameonly");
         assert_eq!(active[0].nostr_pubkey, None);
@@ -2362,7 +2345,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Evicted { evicted_at: 100 },
         });
 
-        let active = wallet.active_tokens().unwrap();
+        let active = wallet.active_tokens();
         assert_eq!(active.len(), 4);
         assert_eq!(
             active[0].status,
@@ -2403,7 +2386,7 @@ mod test_dns_nostr_wallet {
             .apply_block_connected_to(&block_3, 3, block_2_id)
             .unwrap();
         assert!(wallet
-            .active_tokens().unwrap()
+            .active_tokens()
             .iter()
             .all(|token| token.label.as_bytes() != b"alice"));
 
@@ -2413,7 +2396,7 @@ mod test_dns_nostr_wallet {
             .apply_block_connected_to(&reorg_block_3, 3, block_2_id)
             .unwrap();
         let restored_alice = wallet
-            .active_tokens().unwrap()
+            .active_tokens()
             .into_iter()
             .find(|token| token.label.as_bytes() == b"alice")
             .expect("alice should be restored after shallow reorg");
@@ -2516,7 +2499,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Pending,
         });
 
-        let active = wallet.active_tokens().unwrap();
+        let active = wallet.active_tokens();
         let labels: Vec<&[u8]> = active.iter().map(|token| token.label.as_bytes()).collect();
         assert_eq!(
             labels,

@@ -5,16 +5,18 @@ use crate::domain::name_token_wallet_repository::{
 };
 use bitcoin::{Amount, Network, Txid};
 use dns_nostr_token::label::{InvalidLabel, Label};
+use name_token::{NameTokenService, NameTokenServiceError};
 use std::fmt;
 use std::sync::Arc;
 
-/// Use case: validate a DNS label, sync the wallet, check local duplicate labels,
-/// estimate fee rate, build/verify/sign/broadcast a DNS-Nostr Token mint transaction,
-/// and atomically persist both pre-broadcast sync state and post-broadcast token state.
+/// Use case: validate a DNS label, sync the wallet and global Name-Token index, check global
+/// and local duplicate labels, estimate fee rate, build/verify/sign/broadcast a DNS-Nostr Token
+/// mint transaction, and atomically persist both pre-broadcast sync state and post-broadcast token state.
 pub struct MintTokenUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +38,7 @@ pub enum MintTokenUsecaseError {
         immature: Amount,
     },
     Blockchain(BlockchainError),
+    GlobalTokenIndex(NameTokenServiceError),
     Wallet(String),
     BroadcastSucceededButPersistFailed {
         txid: Txid,
@@ -48,11 +51,13 @@ impl MintTokenUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -70,12 +75,13 @@ impl MintTokenUsecase {
             });
         }
 
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         // Save #1 preserves sync progress (including confirmations and mempool evictions)
         // before fee estimation, transaction building, or broadcast.
         self.repository.save(&mut wallet)?;
 
-        if let Some(root) = wallet.global_name_token(&label)? {
+        let global_root = self.name_token_service.get_name_token(label.as_bytes())?;
+        if let Some(root) = global_root {
             return Err(MintTokenUsecaseError::LabelAlreadyRegistered {
                 label,
                 root_outpoint: root.last_outpoint(),
@@ -86,7 +92,8 @@ impl MintTokenUsecase {
         }
 
         let fee_rate = self.blockchain.estimate_fee_rate()?;
-        let prepared = wallet.build_and_sign_mint_transaction(label, fee_rate)?;
+        let prepared =
+            wallet.build_and_sign_mint_transaction(label, global_root.as_ref(), fee_rate)?;
         let txid = self.blockchain.broadcast(&prepared.transaction)?;
 
         wallet.record_broadcasted_mint(prepared, crate::application::unix_timestamp_now());
@@ -103,6 +110,12 @@ impl MintTokenUsecase {
 impl From<BlockchainError> for MintTokenUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
+    }
+}
+
+impl From<NameTokenServiceError> for MintTokenUsecaseError {
+    fn from(error: NameTokenServiceError) -> Self {
+        Self::GlobalTokenIndex(error)
     }
 }
 
@@ -169,6 +182,7 @@ impl fmt::Display for MintTokenUsecaseError {
                 "insufficient funds: needed {needed}, available {available}, immature {immature}"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
+            Self::GlobalTokenIndex(error) => write!(formatter, "global Name-Token index error: {error}"),
             Self::Wallet(error) => write!(formatter, "{error}"),
             Self::BroadcastSucceededButPersistFailed { txid, reason } => write!(
                 formatter,
@@ -335,6 +349,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         );
 
         let err = use_case.execute("Bad_Label").unwrap_err();
@@ -354,10 +372,15 @@ mod test_mint_token_usecase {
         let empty_repo: Arc<dyn NameTokenWalletRepository> =
             Arc::new(SqliteNameTokenWalletRepository::in_memory().unwrap());
         let blockchain = Arc::new(FakeBlockchain::new());
+        let nts = Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                .unwrap(),
+        );
         let err = MintTokenUsecase::new(
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::clone(&nts),
         )
         .execute("alice")
         .unwrap_err();
@@ -368,6 +391,7 @@ mod test_mint_token_usecase {
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            nts,
         )
         .execute("alice")
         .unwrap_err();
@@ -389,6 +413,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         )
         .execute("alice")
         .unwrap_err();
@@ -408,6 +436,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
@@ -424,7 +456,7 @@ mod test_mint_token_usecase {
         assert_eq!(blockchain.broadcast_calls(), 1);
 
         // Simulate mempool eviction during next sync -> remint succeeds at index 1.
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, _| {
             wallet.apply_evicted_txs(vec![(tx1, 1_700_000_500)]);
             Ok(())
         });
@@ -447,7 +479,7 @@ mod test_mint_token_usecase {
     fn failed_broadcast_preserves_sync_progress_without_advancing_token_index_or_change() {
         let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
         let blockchain = Arc::new(FakeBlockchain::new());
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = Block {
                 header: Header {
@@ -470,6 +502,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         )
         .execute("alice")
         .unwrap_err();
@@ -497,6 +533,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             failing_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         )
         .execute("alice")
         .unwrap_err();
@@ -521,6 +561,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
@@ -549,13 +593,17 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         );
 
         let tx1 = use_case.execute("alice").unwrap();
         let mint_tx = blockchain.broadcasted_txs()[0].clone();
 
         // Confirm the mint in block 2.
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = Block {
                 header: Header {
@@ -570,6 +618,8 @@ mod test_mint_token_usecase {
             };
             wallet
                 .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block2, 2, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         // While Confirmed, re-minting is still blocked.
@@ -595,7 +645,7 @@ mod test_mint_token_usecase {
                 script_pubkey: ScriptBuf::new(),
             }],
         };
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block3 = Block {
                 header: Header {
@@ -610,6 +660,8 @@ mod test_mint_token_usecase {
             };
             wallet
                 .apply_block_connected_to(&block3, 3, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block3, 3, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let tx2 = use_case.execute("alice").unwrap();
@@ -634,6 +686,10 @@ mod test_mint_token_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
         );
 
         let master_key = bitcoin::bip32::Xpriv::new_master(
@@ -685,7 +741,7 @@ mod test_mint_token_usecase {
             ],
         };
 
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = Block {
                 header: Header {
@@ -700,6 +756,8 @@ mod test_mint_token_usecase {
             };
             wallet
                 .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block2, 2, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
 
@@ -712,9 +770,77 @@ mod test_mint_token_usecase {
         assert!(blockchain.broadcasted_txs().is_empty());
 
         // Clear sync hook after first sync and verify case-distinct "bob" succeeds.
-        blockchain.set_sync_hook(|_| Ok(()));
+        blockchain.set_sync_hook(|_, _| Ok(()));
         let tx_bob = use_case.execute("bob").unwrap();
         assert_eq!(blockchain.broadcasted_txs().len(), 1);
         assert_eq!(blockchain.broadcasted_txs()[0].compute_txid(), tx_bob);
+    }
+
+    #[test]
+    fn rejects_label_globally_registered_by_another_wallet() {
+        let repo = init_wallet(Some(Amount::from_btc(1.0).unwrap()));
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let use_case = MintTokenUsecase::new(
+            Network::Regtest,
+            Arc::clone(&repo),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::new(
+                NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                    .unwrap(),
+            ),
+        );
+
+        let foreign_script = dns_nostr_token::dns_nostr_token::DnsNostrToken::new(
+            Label::new("charlie").unwrap(),
+            nostr_sdk::Keys::generate().public_key(),
+        )
+        .to_script_pubkey(&ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array(
+            [0x44; 20],
+        )))
+        .unwrap();
+        let foreign_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: foreign_script.minimal_non_dust(),
+                script_pubkey: foreign_script,
+            }],
+        };
+        let expected_outpoint = OutPoint {
+            txid: foreign_tx.compute_txid(),
+            vout: 0,
+        };
+
+        blockchain.set_sync_hook(move |wallet, nts| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block2 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_002,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 2,
+                },
+                txdata: vec![foreign_tx.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let err = use_case.execute("charlie").unwrap_err();
+        assert_eq!(
+            err,
+            MintTokenUsecaseError::LabelAlreadyRegistered {
+                label: Label::new("charlie").unwrap(),
+                root_outpoint: expected_outpoint,
+            }
+        );
+        assert_eq!(blockchain.estimate_fee_rate_calls(), 0);
+        assert_eq!(blockchain.broadcast_calls(), 0);
     }
 }

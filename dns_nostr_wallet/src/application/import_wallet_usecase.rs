@@ -5,6 +5,7 @@ use crate::domain::name_token_wallet_repository::{
 };
 use bip39::Mnemonic;
 use bitcoin::Network;
+use name_token::NameTokenService;
 use std::fmt;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ pub struct ImportWalletUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,11 +31,13 @@ impl ImportWalletUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -44,7 +48,7 @@ impl ImportWalletUsecase {
         }
 
         let mut wallet = DnsNostrWallet::new(&mnemonic, self.network)?;
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         self.repository.create(&mnemonic, &mut wallet)?;
         Ok(())
     }
@@ -120,10 +124,14 @@ mod test_import_wallet_usecase {
         blockchain: Arc<FakeBlockchain>,
         phrase: &str,
     ) -> Result<(), ImportWalletUsecaseError> {
+        let name_token_service = Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default())).unwrap(),
+        );
         ImportWalletUsecase::new(
             Network::Regtest,
             repository,
             blockchain,
+            name_token_service,
         )
         .execute(phrase)
     }
@@ -198,7 +206,7 @@ mod test_import_wallet_usecase {
     fn historical_confirmed_utxos_synced_during_import_persist_atomically() {
         let repository = in_memory_repo();
         let blockchain = Arc::new(FakeBlockchain::new());
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
             let fund_tx = Transaction {

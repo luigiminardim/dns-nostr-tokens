@@ -1,9 +1,9 @@
+use crate::{Label, NameToken, NameTokenEvent, NameTokenRepository, NameTokenRepositoryError};
 use bdk_chain::BlockId;
 use bitcoin::{
     hex::{Case, DisplayHex, FromHex},
     BlockHash, OutPoint,
 };
-use name_token::{Label, NameToken, NameTokenEvent, NameTokenRepository, NameTokenRepositoryError};
 use std::{
     fmt,
     path::Path,
@@ -15,6 +15,7 @@ use std::{
 pub enum SqliteRepositoryError {
     CreateParentDir(std::io::Error),
     Sqlite(rusqlite::Error),
+    LockPoisoned,
 }
 
 impl fmt::Display for SqliteRepositoryError {
@@ -24,6 +25,7 @@ impl fmt::Display for SqliteRepositoryError {
                 write!(formatter, "failed to create SQLite parent directory: {error}")
             }
             Self::Sqlite(error) => write!(formatter, "SQLite error: {error}"),
+            Self::LockPoisoned => write!(formatter, "SQLite connection mutex poisoned"),
         }
     }
 }
@@ -33,6 +35,7 @@ impl std::error::Error for SqliteRepositoryError {
         match self {
             Self::CreateParentDir(error) => Some(error),
             Self::Sqlite(error) => Some(error),
+            Self::LockPoisoned => None,
         }
     }
 }
@@ -50,8 +53,7 @@ impl SqliteNameTokenRepository {
                 std::fs::create_dir_all(parent).map_err(SqliteRepositoryError::CreateParentDir)?;
             }
         }
-        let sqlite =
-            rusqlite::Connection::open(path).map_err(SqliteRepositoryError::Sqlite)?;
+        let sqlite = rusqlite::Connection::open(path).map_err(SqliteRepositoryError::Sqlite)?;
         sqlite
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
@@ -62,8 +64,7 @@ impl SqliteNameTokenRepository {
         let this = Self {
             connection: Arc::new(Mutex::new(sqlite)),
         };
-        this.create_tables()
-            .map_err(SqliteRepositoryError::Sqlite)?;
+        this.create_tables()?;
         Ok(this)
     }
 
@@ -76,48 +77,66 @@ impl SqliteNameTokenRepository {
         let this = Self {
             connection: Arc::new(Mutex::new(sqlite)),
         };
-        this.create_tables()
-            .map_err(SqliteRepositoryError::Sqlite)?;
+        this.create_tables()?;
         Ok(this)
     }
 
-    fn create_tables(&self) -> Result<(), rusqlite::Error> {
-        let mut connection = self.connection.lock().unwrap();
-        let transaction = connection.transaction()?;
-        transaction.execute("DROP TABLE IF EXISTS state", [])?;
-        transaction.execute("DROP TABLE IF EXISTS name_token_versions", [])?;
+    fn create_tables(&self) -> Result<(), SqliteRepositoryError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| SqliteRepositoryError::LockPoisoned)?;
+        let transaction = connection
+            .transaction()
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction
+            .execute("DROP TABLE IF EXISTS state", [])
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction
+            .execute("DROP TABLE IF EXISTS name_token_versions", [])
+            .map_err(SqliteRepositoryError::Sqlite)?;
 
-        transaction.execute(
-            "CREATE TABLE IF NOT EXISTS chain_checkpoints (
-                height INTEGER PRIMARY KEY,
-                blockhash CHAR(64) NOT NULL
-            )",
-            [],
-        )?;
-        transaction.execute(
-            "CREATE TABLE IF NOT EXISTS name_tokens (
-                first_txid CHAR(64) NOT NULL,
-                first_vout UNSIGNED INTEGER NOT NULL,
-                label_hex TEXT NOT NULL,
-                events_json TEXT NOT NULL,
-                last_txid CHAR(64) NOT NULL,
-                last_vout UNSIGNED INTEGER NOT NULL,
-                PRIMARY KEY (first_txid, first_vout)
-            )",
-            [],
-        )?;
-        transaction.execute(
-            "CREATE INDEX IF NOT EXISTS idx_name_tokens_label_hex ON name_tokens (label_hex)",
-            [],
-        )?;
-        transaction.execute(
-            "CREATE INDEX IF NOT EXISTS idx_name_tokens_last_outpoint ON name_tokens (last_txid, last_vout)",
-            [],
-        )?;
-        transaction.commit()
+        transaction
+            .execute(
+                "CREATE TABLE IF NOT EXISTS chain_checkpoints (
+                    height INTEGER PRIMARY KEY,
+                    blockhash CHAR(64) NOT NULL
+                )",
+                [],
+            )
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction
+            .execute(
+                "CREATE TABLE IF NOT EXISTS name_tokens (
+                    first_txid CHAR(64) NOT NULL,
+                    first_vout UNSIGNED INTEGER NOT NULL,
+                    label_hex TEXT NOT NULL,
+                    events_json TEXT NOT NULL,
+                    last_txid CHAR(64) NOT NULL,
+                    last_vout UNSIGNED INTEGER NOT NULL,
+                    PRIMARY KEY (first_txid, first_vout)
+                )",
+                [],
+            )
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_name_tokens_label_hex ON name_tokens (label_hex)",
+                [],
+            )
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_name_tokens_last_outpoint ON name_tokens (last_txid, last_vout)",
+                [],
+            )
+            .map_err(SqliteRepositoryError::Sqlite)?;
+        transaction.commit().map_err(SqliteRepositoryError::Sqlite)
     }
 
-    fn lock_connection(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, NameTokenRepositoryError> {
+    fn lock_connection(
+        &self,
+    ) -> Result<MutexGuard<'_, rusqlite::Connection>, NameTokenRepositoryError> {
         self.connection
             .lock()
             .map_err(|_| NameTokenRepositoryError::CorruptedState("SQLite mutex poisoned".to_string()))
@@ -148,8 +167,9 @@ impl SqliteNameTokenRepository {
         transaction: &rusqlite::Transaction<'_>,
         updated_token: &NameToken,
     ) -> Result<(), NameTokenRepositoryError> {
-        let events_json = serde_json::to_string(updated_token.events())
-            .map_err(|e| NameTokenRepositoryError::CorruptedState(format!("failed to serialize events: {e}")))?;
+        let events_json = serde_json::to_string(updated_token.events()).map_err(|e| {
+            NameTokenRepositoryError::CorruptedState(format!("failed to serialize events: {e}"))
+        })?;
         transaction
             .execute(
                 "INSERT INTO name_tokens (
@@ -439,11 +459,9 @@ mod test_sqlite_name_token_repository {
                 )
                 .unwrap();
         }
-        let label = Label::try_from(b"alice".as_slice()).unwrap();
         let err = repository
             .get_name_token_by_outpoint(OutPoint::new(bitcoin::Txid::all_zeros(), 0))
             .unwrap_err();
         assert!(matches!(err, NameTokenRepositoryError::CorruptedState(_)));
-        let _ = label;
     }
 }

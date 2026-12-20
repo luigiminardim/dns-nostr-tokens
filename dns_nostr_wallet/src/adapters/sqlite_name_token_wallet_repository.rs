@@ -95,18 +95,7 @@ impl SqliteNameTokenWalletRepository {
             )",
             [],
         )?;
-        tx.execute(
-            "CREATE TABLE IF NOT EXISTS name_tokens (
-                first_txid TEXT NOT NULL,
-                first_vout INTEGER NOT NULL CHECK (first_vout >= 0),
-                label_hex TEXT NOT NULL,
-                events_json TEXT NOT NULL,
-                PRIMARY KEY (first_txid, first_vout)
-            )",
-            [],
-        )?;
         ChangeSet::init_sqlite_tables(tx)?;
-        tx.execute_batch("PRAGMA user_version = 1;")?;
         Ok(())
     }
 
@@ -470,117 +459,6 @@ impl SqliteNameTokenWalletRepository {
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))
     }
 
-    fn flush_staged_global_tokens(
-        tx: &Transaction<'_>,
-        wallet: &DnsNostrWallet,
-    ) -> Result<(), WalletRepositoryError> {
-        use bitcoin::hex::{Case, DisplayHex};
-        let staged = wallet
-            .staged_global_token_changes()
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-
-        for first_outpoint in &staged.deleted_first_outpoints {
-            tx.execute(
-                "DELETE FROM name_tokens WHERE first_txid = ?1 AND first_vout = ?2",
-                params![first_outpoint.txid.to_string(), first_outpoint.vout],
-            )
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        }
-
-        for token in &staged.upserted_tokens {
-            let events_json = serde_json::to_string(token.events()).map_err(|error| {
-                WalletRepositoryError::Storage(format!("failed to serialize name_token events: {error}"))
-            })?;
-            tx.execute(
-                "INSERT INTO name_tokens (first_txid, first_vout, label_hex, events_json)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(first_txid, first_vout) DO UPDATE SET
-                     label_hex = excluded.label_hex,
-                     events_json = excluded.events_json",
-                params![
-                    token.first_position().txid().to_string(),
-                    token.first_position().vout(),
-                    token.label().as_ref().to_vec().to_hex_string(Case::Lower),
-                    events_json,
-                ],
-            )
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    fn select_global_name_tokens(
-        tx: &Transaction<'_>,
-    ) -> Result<Vec<name_token::NameToken>, WalletRepositoryError> {
-        use bitcoin::hex::FromHex;
-        let mut stmt = tx
-            .prepare("SELECT first_txid, first_vout, label_hex, events_json FROM name_tokens")
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-
-        let mut tokens = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?
-        {
-            let first_txid_str: String = row
-                .get(0)
-                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-            let raw_first_vout: i64 = row
-                .get(1)
-                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-            let label_hex: String = row
-                .get(2)
-                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-            let events_json: String = row
-                .get(3)
-                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-
-            let first_txid = Txid::from_str(&first_txid_str).map_err(|error| {
-                WalletRepositoryError::CorruptedState(format!(
-                    "invalid name_tokens.first_txid `{first_txid_str}`: {error}"
-                ))
-            })?;
-            let first_vout = u32::try_from(raw_first_vout).map_err(|_| {
-                WalletRepositoryError::CorruptedState(format!(
-                    "invalid name_tokens.first_vout `{raw_first_vout}`"
-                ))
-            })?;
-            let label_bytes = Vec::<u8>::from_hex(&label_hex).map_err(|error| {
-                WalletRepositoryError::CorruptedState(format!(
-                    "invalid name_tokens.label_hex `{label_hex}`: {error}"
-                ))
-            })?;
-            let label = name_token::Label::try_from(label_bytes).map_err(|error| {
-                WalletRepositoryError::CorruptedState(format!(
-                    "invalid name_tokens.label: {error}"
-                ))
-            })?;
-            let events: Vec<name_token::NameTokenEvent> =
-                serde_json::from_str(&events_json).map_err(|error| {
-                    WalletRepositoryError::CorruptedState(format!(
-                        "invalid name_tokens.events_json: {error}"
-                    ))
-                })?;
-            if events.is_empty() {
-                return Err(WalletRepositoryError::CorruptedState(
-                    "persisted name_token has empty events".into(),
-                ));
-            }
-            let token = name_token::NameToken::new(label, events);
-            let expected_first = token.first_position().outpoint();
-            if expected_first.txid != first_txid || expected_first.vout != first_vout {
-                return Err(WalletRepositoryError::CorruptedState(format!(
-                    "name_tokens primary key ({first_txid}:{first_vout}) does not match first event outpoint ({expected_first})"
-                )));
-            }
-            tokens.push(token);
-        }
-        Ok(tokens)
-    }
-
     fn create_in_conn(
         conn: &mut Connection,
         mnemonic: &Mnemonic,
@@ -617,7 +495,6 @@ impl SqliteNameTokenWalletRepository {
         for output in &wallet.staged_token_changes().upserted_outputs {
             Self::upsert_token_output(&tx, output)?;
         }
-        Self::flush_staged_global_tokens(&tx, wallet)?;
 
         tx.commit()
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
@@ -660,7 +537,6 @@ impl SqliteNameTokenWalletRepository {
         for output in &token_changes.upserted_outputs {
             Self::upsert_token_output(&tx, output)?;
         }
-        Self::flush_staged_global_tokens(&tx, wallet)?;
 
         tx.commit()
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
@@ -673,25 +549,6 @@ impl SqliteNameTokenWalletRepository {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-
-        let wallet_table_exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='dns_nostr_wallet')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-        if wallet_table_exists {
-            let user_version: i64 = tx
-                .query_row("PRAGMA user_version", [], |row| row.get(0))
-                .map_err(|error| WalletRepositoryError::Storage(error.to_string()))?;
-            if user_version != 1 {
-                return Err(WalletRepositoryError::CorruptedState(format!(
-                    "incompatible wallet.sqlite schema version ({user_version}, expected 1); \
-                     re-import your seed phrase with `wallet import` or reset local state with `just containers-reset`"
-                )));
-            }
-        }
 
         let wallet_row = Self::select_wallet_row(&tx)?;
         let changeset = ChangeSet::from_sqlite(&tx).map_err(Self::map_read_error)?;
@@ -715,7 +572,6 @@ impl SqliteNameTokenWalletRepository {
                     })?;
 
                 let token_outputs = Self::select_token_outputs(&tx)?;
-                let global_name_tokens = Self::select_global_name_tokens(&tx)?;
 
                 let mnemonic = Mnemonic::parse(&mnemonic_str).map_err(|error| {
                     WalletRepositoryError::CorruptedState(format!(
@@ -765,7 +621,6 @@ impl SqliteNameTokenWalletRepository {
                     master_key,
                     token_outputs,
                     next_token_derivation_index,
-                    global_name_tokens,
                 )
                 .map_err(|error| WalletRepositoryError::CorruptedState(error.to_string()))?;
                 Ok(Some(wallet))
@@ -1179,6 +1034,7 @@ mod test_sqlite_name_token_wallet_repository {
         let prepared = wallet
             .build_and_sign_mint_transaction(
                 Label::new("alice").unwrap(),
+                None,
                 FeeRate::from_sat_per_kwu(250),
             )
             .unwrap();
@@ -1327,6 +1183,7 @@ mod test_sqlite_name_token_wallet_repository {
         let prepared = wallet
             .build_and_sign_mint_transaction(
                 Label::new("alice").unwrap(),
+                None,
                 FeeRate::from_sat_per_kwu(250),
             )
             .unwrap();
@@ -1520,6 +1377,7 @@ mod test_sqlite_name_token_wallet_repository {
         let prepared = wallet
             .build_and_sign_mint_transaction(
                 Label::new("alice").unwrap(),
+                None,
                 FeeRate::from_sat_per_kwu(250),
             )
             .unwrap();
@@ -1587,7 +1445,7 @@ mod test_sqlite_name_token_wallet_repository {
         }
 
         let reloaded = repo.load().unwrap().unwrap();
-        let active = reloaded.active_tokens().unwrap();
+        let active = reloaded.active_tokens();
         assert_eq!(active.len(), 2);
         assert_eq!(active[0].label.as_bytes(), b"nameonly");
         assert_eq!(active[0].nostr_pubkey, None);

@@ -68,7 +68,7 @@ do not add token update/transfer/revoke commands unless explicitly asked.
 
 | Directory | Contract | Role |
 | --------- | -------- | ---- |
-| `name_token/` | [README](name_token/README.md), [src](name_token/src/README.md) | Name-Token domain, repository port, service |
+| `name_token/` | [README](name_token/README.md), [src](name_token/src/README.md), [sqlite](name_token/src/sqlite/README.md) | Name-Token domain, synchronous repository port, service, optional SQLite adapter (`sqlite` feature) |
 | `dns_nostr_token/` | [README](dns_nostr_token/README.md), [src](dns_nostr_token/src/README.md) | `Label`, `DnsNostrToken`, `DnsNostrService` |
 | `dns_nostr_server/` | [README](dns_nostr_server/README.md), [src](dns_nostr_server/src/README.md) | DNS authority, SQLite repository, Bitcoin watcher, Nostr lookups, env config |
 | `dns_nostr_wallet/` | [README](dns_nostr_wallet/README.md), [src](dns_nostr_wallet/src/README.md), [adapters](dns_nostr_wallet/src/adapters/README.md), [application](dns_nostr_wallet/src/application/README.md), [domain](dns_nostr_wallet/src/domain/README.md) | Wallet CLI |
@@ -178,7 +178,7 @@ just dns-query <label> [type]                   # query local dns_nostr_server v
 - Naming: `PascalCase` types, `snake_case` functions and files, `test_<concept>` test modules.
 - **Architectural role naming convention**: Structs and file names must be postfixed with their architectural class type / role:
   - **Use Cases** (`application/`): Postfixed with `Usecase` and `*_usecase.rs` (e.g., `SendBitcoinUsecase` in `send_bitcoin_usecase.rs`, `GetBalanceUsecase` in `get_balance_usecase.rs`, `CreateWalletUsecase` in `create_wallet_usecase.rs`).
-  - **Domain Services** (`domain/`): Postfixed with `Service` and `*_service.rs` (e.g., `SyncService` in `sync_service.rs`, `NameTokenService` in `name_token_service.rs`, `DnsNostrService` in `dns_nostr_service.rs`).
+  - **Domain Services** (`domain/`): Postfixed with `Service` and `*_service.rs` (e.g., `NameTokenService` in `name_token_service.rs`, `DnsNostrService` in `dns_nostr_service.rs`).
   - **Repositories** (`domain/` and `adapters/`): Postfixed with `Repository` and `*_repository.rs` (`Repository` is already a role postfix — do not add `Port` or `Adapter`, e.g., `NameTokenWalletRepository` in `name_token_wallet_repository.rs`, `SqliteNameTokenWalletRepository` in `sqlite_name_token_wallet_repository.rs`).
   - **Ports** (`domain/`): Postfixed with `Port` and `*_port.rs` (e.g., `BlockchainPort` in `blockchain_port.rs`).
   - **Adapters** (`adapters/`): Postfixed with `Adapter` and `*_adapter.rs` (e.g., `RpcBlockchainAdapter` in `rpc_blockchain_adapter.rs`).

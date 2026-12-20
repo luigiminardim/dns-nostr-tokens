@@ -5,15 +5,17 @@ use crate::domain::name_token_wallet_repository::{
 };
 use bip39::Mnemonic;
 use bitcoin::Network;
+use name_token::NameTokenService;
 use std::fmt;
 use std::sync::Arc;
 
-/// Use case: generate a new BIP39 mnemonic, anchor the wallet at the active chain tip,
-/// and persist it atomically via the repository.
+/// Use case: generate a new BIP39 mnemonic, sync the wallet and global Name-Token index,
+/// and persist the wallet atomically via the repository.
 pub struct CreateWalletUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +30,13 @@ impl CreateWalletUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -45,7 +49,7 @@ impl CreateWalletUsecase {
         let mnemonic =
             Mnemonic::generate(MNEMONIC_WORD_COUNT).expect("12 is a valid BIP39 word count");
         let mut wallet = DnsNostrWallet::new(&mnemonic, self.network)?;
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         self.repository.create(&mnemonic, &mut wallet)?;
         Ok(mnemonic)
     }
@@ -89,6 +93,11 @@ mod test_create_wallet_usecase {
     use super::*;
     use crate::adapters::sqlite_name_token_wallet_repository::SqliteNameTokenWalletRepository;
     use crate::domain::blockchain_port::FakeBlockchain;
+    use name_token::InMemoryNameTokenRepository;
+
+    fn in_memory_name_token_service() -> Arc<NameTokenService> {
+        Arc::new(NameTokenService::new(Box::new(InMemoryNameTokenRepository::default())).unwrap())
+    }
 
     #[test]
     fn stores_a_valid_12_word_mnemonic_and_anchors_tip() {
@@ -100,6 +109,7 @@ mod test_create_wallet_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap();
@@ -119,6 +129,7 @@ mod test_create_wallet_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         );
         use_case.execute().unwrap();
         assert_eq!(blockchain.sync_calls(), 1);
@@ -139,6 +150,7 @@ mod test_create_wallet_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();

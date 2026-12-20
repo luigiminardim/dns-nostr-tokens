@@ -96,6 +96,12 @@ impl EnvironmentConfig {
         self.wallet_dir.join(DEFAULT_WALLET_DB_NAME)
     }
 
+    /// Full path to the SQLite global Name-Token index database file.
+    pub fn name_tokens_db_path(&self) -> PathBuf {
+        const DEFAULT_NAME_TOKENS_DB_NAME: &str = "name-tokens.sqlite";
+        self.wallet_dir.join(DEFAULT_NAME_TOKENS_DB_NAME)
+    }
+
     fn parse_network(name: &str) -> Result<Network, ConfigError> {
         match name {
             "regtest" => Ok(Network::Regtest),
@@ -252,6 +258,10 @@ mod test_environment_config {
         assert_eq!(
             config.db_path(),
             PathBuf::from("/somewhere/else/wallet.sqlite")
+        );
+        assert_eq!(
+            config.name_tokens_db_path(),
+            PathBuf::from("/somewhere/else/name-tokens.sqlite")
         );
         assert_eq!(config.bitcoin_rpc_url, "https://btc.local:8332");
         assert_eq!(config.bitcoin_rpc_user, "alice");

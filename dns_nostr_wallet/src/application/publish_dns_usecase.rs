@@ -7,16 +7,19 @@ use crate::domain::nostr_relay_port::{NostrRelayError, NostrRelayPort};
 use crate::domain::zone_file::{ZoneFile, ZoneFileError};
 use bitcoin::Network;
 use dns_nostr_token::label::{InvalidLabel, Label};
+use name_token::{NameTokenService, NameTokenServiceError};
 use nostr_sdk::{EventId, PublicKey};
 use std::fmt;
 use std::sync::Arc;
 
-/// Use case: validate a DNS label and zone file locally, sync and persist Bitcoin state,
-/// verify a confirmed matching-pubkey Token UTXO, sign a Nostr kind 1 event, and publish it.
+/// Use case: validate a DNS label and zone file locally, sync and persist Bitcoin state and
+/// global Name-Token index, verify global First-is-Root ownership and matching Nostr pubkey,
+/// sign a Nostr kind 1 event, and publish it.
 pub struct PublishDnsUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
     nostr_relay: Arc<dyn NostrRelayPort>,
 }
 
@@ -30,6 +33,7 @@ pub enum PublishDnsUsecaseError {
         stored: Network,
     },
     Blockchain(BlockchainError),
+    GlobalTokenIndex(NameTokenServiceError),
     TokenNotFound(Label),
     TokenMissingDnsNostrSection(Label),
     TokenPendingConfirmation(Label),
@@ -52,12 +56,14 @@ impl PublishDnsUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-            nostr_relay: Arc<dyn NostrRelayPort>,
+        name_token_service: Arc<NameTokenService>,
+        nostr_relay: Arc<dyn NostrRelayPort>,
     ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
             nostr_relay,
         }
     }
@@ -82,10 +88,11 @@ impl PublishDnsUsecase {
             });
         }
 
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         self.repository.save(&mut wallet)?;
 
-        let event = wallet.sign_dns_zone_event(&label, &zone_file)?;
+        let global_root = self.name_token_service.get_name_token(label.as_bytes())?;
+        let event = wallet.sign_dns_zone_event(&label, &zone_file, global_root.as_ref())?;
         let event_id = self.nostr_relay.publish_event(&event)?;
         Ok(event_id)
     }
@@ -100,6 +107,12 @@ impl From<WalletRepositoryError> for PublishDnsUsecaseError {
 impl From<BlockchainError> for PublishDnsUsecaseError {
     fn from(error: BlockchainError) -> Self {
         Self::Blockchain(error)
+    }
+}
+
+impl From<NameTokenServiceError> for PublishDnsUsecaseError {
+    fn from(error: NameTokenServiceError) -> Self {
+        Self::GlobalTokenIndex(error)
     }
 }
 
@@ -148,6 +161,7 @@ impl fmt::Display for PublishDnsUsecaseError {
                 "configured network ({configured}) does not match stored wallet network ({stored})"
             ),
             Self::Blockchain(error) => write!(formatter, "{error}"),
+            Self::GlobalTokenIndex(error) => write!(formatter, "global Name-Token index error: {error}"),
             Self::TokenNotFound(label) => {
                 write!(formatter, "no token found in this wallet for label `{label}`")
             }
@@ -318,6 +332,13 @@ text IN TXT \"hello\"
         Arc::new(repo)
     }
 
+    fn in_memory_name_token_service() -> Arc<NameTokenService> {
+        Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn fails_fast_on_invalid_label_and_invalid_zone_with_zero_io() {
         let repo = Arc::new(CountingRepository::new(init_wallet()));
@@ -327,6 +348,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         );
 
@@ -355,6 +377,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -366,6 +389,7 @@ text IN TXT \"hello\"
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -388,11 +412,13 @@ text IN TXT \"hello\"
         let relay = Arc::new(FakeNostrRelay::new());
 
         let tx = make_token_tx("alice", alice_pubkey(), 0, 1);
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![tx.clone()]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
 
@@ -400,6 +426,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo) as Arc<dyn NameTokenWalletRepository>,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -426,18 +453,22 @@ text IN TXT \"hello\"
             "timed out".into(),
         )));
 
+        let nts = in_memory_name_token_service();
         // Case 1: ownership check fails (TokenNotFound), sync height 1 still persisted.
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let err = PublishDnsUsecase::new(
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            Arc::clone(&nts),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -450,17 +481,20 @@ text IN TXT \"hello\"
 
         // Case 2: relay publish fails, sync height 2 still persisted.
         let tx = make_token_tx("alice", alice_pubkey(), 0, 2);
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = make_block(tip.hash, 2, vec![tx.clone()]);
             wallet
                 .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block2, 2, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let err = PublishDnsUsecase::new(
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            nts,
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         )
         .execute("alice", VALID_ZONE)
@@ -486,6 +520,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
             Arc::clone(&relay) as Arc<dyn NostrRelayPort>,
         );
         assert_eq!(
@@ -495,11 +530,13 @@ text IN TXT \"hello\"
 
         // TokenPubkeyMismatch
         let tx_foreign = make_token_tx("alice", foreign_pk, 0, 1);
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![tx_foreign.clone()]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         assert_eq!(
@@ -531,17 +568,20 @@ text IN TXT \"hello\"
         };
         let repo_spent = init_wallet();
         let bc_spent = Arc::new(FakeBlockchain::new());
-        bc_spent.set_sync_hook(move |wallet| {
+        bc_spent.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![tx_owned.clone(), spend_tx.clone()]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let uc_spent = PublishDnsUsecase::new(
             Network::Regtest,
             repo_spent,
             bc_spent,
+            in_memory_name_token_service(),
             Arc::new(FakeNostrRelay::new()),
         );
         assert_eq!(
@@ -594,11 +634,13 @@ text IN TXT \"hello\"
         let repo_name_only = init_wallet();
         let bc_name_only = Arc::new(FakeBlockchain::new());
         let tx_name_only_clone = tx_name_only.clone();
-        bc_name_only.set_sync_hook(move |wallet| {
+        bc_name_only.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![tx_name_only_clone.clone()]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let relay_name_only = Arc::new(FakeNostrRelay::new());
@@ -606,6 +648,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             repo_name_only,
             bc_name_only,
+            in_memory_name_token_service(),
             Arc::clone(&relay_name_only) as Arc<dyn NostrRelayPort>,
         );
         assert_eq!(
@@ -614,15 +657,17 @@ text IN TXT \"hello\"
         );
         assert!(relay_name_only.published_events().is_empty());
 
-        // Coexisting confirmed matching DNS-Nostr token wins over name-only token.
+        // Name-only root at blockindex 0 blocks coexisting DNS-Nostr duplicate at blockindex 1.
         let tx_matching = make_token_tx("alice", expected_pk, 1, 0x88);
         let repo_coexist = init_wallet();
         let bc_coexist = Arc::new(FakeBlockchain::new());
-        bc_coexist.set_sync_hook(move |wallet| {
+        bc_coexist.set_sync_hook(move |wallet, nts| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = make_block(tip.hash, 1, vec![tx_name_only.clone(), tx_matching.clone()]);
             wallet
                 .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         let relay_coexist = Arc::new(FakeNostrRelay::new());
@@ -630,6 +675,7 @@ text IN TXT \"hello\"
             Network::Regtest,
             repo_coexist,
             bc_coexist,
+            in_memory_name_token_service(),
             Arc::clone(&relay_coexist) as Arc<dyn NostrRelayPort>,
         );
         assert_eq!(
@@ -637,5 +683,121 @@ text IN TXT \"hello\"
             PublishDnsUsecaseError::TokenMissingDnsNostrSection(Label::new("alice").unwrap())
         );
         assert_eq!(relay_coexist.published_events().len(), 0);
+    }
+
+    #[test]
+    fn rejects_confirmed_non_root_duplicate_and_pending_mint_when_another_wallet_holds_root() {
+        let alice = Label::new("alice").unwrap();
+        let expected_pk = alice_pubkey();
+        let foreign_script = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array([0x66; 20]));
+        let foreign_ins = dns_nostr_token::dns_nostr_token::DnsNostrToken::new(
+            alice.clone(),
+            nostr_sdk::Keys::generate().public_key(),
+        )
+        .to_script_pubkey(&foreign_script)
+        .unwrap();
+        let tx_foreign_root = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0x91; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: foreign_ins.minimal_non_dust(),
+                script_pubkey: foreign_ins,
+            }],
+        };
+        let foreign_root_outpoint = OutPoint {
+            txid: tx_foreign_root.compute_txid(),
+            vout: 0,
+        };
+
+        // Case 1: wallet holds confirmed duplicate at blockindex 1 while foreign wallet holds root at blockindex 0.
+        let tx_owned_dup = make_token_tx("alice", expected_pk, 0, 0x92);
+        let repo_dup = init_wallet();
+        let bc_dup = Arc::new(FakeBlockchain::new());
+        let tx_foreign_clone = tx_foreign_root.clone();
+        bc_dup.set_sync_hook(move |wallet, nts| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![tx_foreign_clone.clone(), tx_owned_dup.clone()]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+        let relay_dup = Arc::new(FakeNostrRelay::new());
+        let err_dup = PublishDnsUsecase::new(
+            Network::Regtest,
+            repo_dup,
+            bc_dup,
+            in_memory_name_token_service(),
+            Arc::clone(&relay_dup) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(
+            err_dup,
+            PublishDnsUsecaseError::TokenNotGlobalRoot {
+                label: alice.clone(),
+                root_outpoint: foreign_root_outpoint,
+            }
+        );
+        assert!(relay_dup.published_events().is_empty());
+
+        // Case 2: wallet holds local pending mint while foreign wallet holds confirmed global root.
+        let tx_pending_local = make_token_tx("alice", expected_pk, 0, 0x93);
+        let repo_pending = init_wallet();
+        let bc_pending = Arc::new(FakeBlockchain::new());
+        bc_pending.set_sync_hook(move |wallet, nts| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block1 = make_block(tip.hash, 1, vec![tx_foreign_root.clone()]);
+            wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            nts.apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            let out = crate::domain::name_token_output::NameTokenOutput {
+                outpoint: OutPoint {
+                    txid: tx_pending_local.compute_txid(),
+                    vout: 0,
+                },
+                txout: tx_pending_local.output[0].clone(),
+                derivation_index: 0,
+                status: crate::domain::name_token_output::TokenOutputStatus::Pending,
+            };
+            wallet.record_broadcasted_mint(
+                crate::domain::dns_nostr_wallet::PreparedMint {
+                    transaction: tx_pending_local.clone(),
+                    token_output: out,
+                },
+                1_700_000_001,
+            );
+            Ok(())
+        });
+        let relay_pending = Arc::new(FakeNostrRelay::new());
+        let err_pending = PublishDnsUsecase::new(
+            Network::Regtest,
+            repo_pending,
+            bc_pending,
+            in_memory_name_token_service(),
+            Arc::clone(&relay_pending) as Arc<dyn NostrRelayPort>,
+        )
+        .execute("alice", VALID_ZONE)
+        .unwrap_err();
+        assert_eq!(
+            err_pending,
+            PublishDnsUsecaseError::TokenNotGlobalRoot {
+                label: alice,
+                root_outpoint: foreign_root_outpoint,
+            }
+        );
+        assert!(relay_pending.published_events().is_empty());
     }
 }

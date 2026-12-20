@@ -3,14 +3,13 @@ use dns_nostr_server::{
     environment_config::EnvironmentConfig,
     nostr_authority::NostrAuthority,
     nostr_events_repository::NostrEventsRepository,
-    sqlite_name_token_repository::SqliteNameTokenRepository,
 };
 use dns_nostr_token::dns_nostr_service::DnsNostrService;
 use hickory_server::{
     authority::{Authority, Catalog},
     ServerFuture,
 };
-use name_token::{NameTokenService, NameTokenServiceError};
+use name_token::{sqlite::SqliteNameTokenRepository, NameTokenService, NameTokenServiceError};
 use std::{process::ExitCode, sync::Arc};
 use tokio::net::UdpSocket;
 

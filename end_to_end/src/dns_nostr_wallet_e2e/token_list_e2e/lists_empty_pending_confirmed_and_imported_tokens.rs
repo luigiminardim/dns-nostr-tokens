@@ -42,7 +42,10 @@ pub fn run(
         ));
     }
     let pending_entry = &pending_items[0];
-    assert_seven_keys(pending_entry)?;
+    assert_eight_keys(pending_entry)?;
+    if pending_entry.get("validity").and_then(Value::as_str) != Some("pending") {
+        return Err(format!("expected validity `pending`, got: {pending_entry}"));
+    }
     if pending_entry["label"] != label.as_str()
         || pending_entry["outpoint"] != format!("{mint_txid}:0")
         || pending_entry["status"] != "pending"
@@ -116,12 +119,12 @@ fn parse_json_array(raw: &str) -> Result<Vec<Value>, String> {
         .ok_or_else(|| format!("expected JSON array, got: {raw}"))
 }
 
-fn assert_seven_keys(entry: &Value) -> Result<(), String> {
+fn assert_eight_keys(entry: &Value) -> Result<(), String> {
     let obj = entry
         .as_object()
         .ok_or_else(|| format!("expected JSON object, got: {entry}"))?;
-    if obj.len() != 7 {
-        return Err(format!("expected 7 keys in {entry}, found {}", obj.len()));
+    if obj.len() != 8 {
+        return Err(format!("expected 8 keys in {entry}, found {}", obj.len()));
     }
     if obj.contains_key("derivation_index") {
         return Err(format!("derivation_index must not be exposed: {entry}"));
@@ -131,6 +134,7 @@ fn assert_seven_keys(entry: &Value) -> Result<(), String> {
         "label_hex",
         "outpoint",
         "status",
+        "validity",
         "block_height",
         "confirmations",
         "nostr_pubkey",

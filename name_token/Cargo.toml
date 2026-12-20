@@ -4,11 +4,14 @@ version = "0.0.0"
 edition = "2021"
 
 [dependencies]
-async-trait.workspace = true
 bdk_chain = { version = "0.23.3", features = ["serde"] }
 bitcoin.workspace = true
+rusqlite = { version = "0.31.0", features = ["bundled"], optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
+
+[features]
+sqlite = ["dep:rusqlite", "dep:serde_json"]
 
 [dev-dependencies]
 serde_json.workspace = true
-tokio.workspace = true

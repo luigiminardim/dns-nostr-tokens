@@ -1,4 +1,5 @@
 mod mints_sequentially_and_isolates_token_utxos;
+mod rejects_globally_registered_label;
 mod rejects_insufficient_funds;
 mod rejects_invalid_label;
 
@@ -20,6 +21,10 @@ pub fn run_all(
     passed += report_step(
         "dns_nostr_wallet::token::rejects_invalid_label",
         rejects_invalid_label::run(wallet_cli),
+    )?;
+    passed += report_step(
+        "dns_nostr_wallet::token::rejects_globally_registered_label",
+        rejects_globally_registered_label::run(wallet_cli, bitcoin_client),
     )?;
     passed += report_step(
         "dns_nostr_wallet::token::rejects_insufficient_funds",

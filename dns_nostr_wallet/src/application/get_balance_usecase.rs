@@ -3,6 +3,7 @@ use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
 use bitcoin::{Amount, Network};
+use name_token::NameTokenService;
 use std::fmt;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ pub struct GetBalanceUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,11 +32,13 @@ impl GetBalanceUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -50,7 +54,7 @@ impl GetBalanceUsecase {
             });
         }
 
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         self.repository.save(&mut wallet)?;
         Ok(wallet.spendable_balance())
     }
@@ -114,11 +118,18 @@ mod test_get_balance_usecase {
         Arc::new(repository)
     }
 
+    fn in_memory_name_token_service() -> Arc<NameTokenService> {
+        Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn syncs_persists_and_returns_confirmed_plus_trusted_pending_excluding_immature_coinbase() {
         let repository = init_wallet(Network::Regtest);
         let blockchain = Arc::new(FakeBlockchain::new());
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
 
@@ -188,6 +199,7 @@ mod test_get_balance_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap();
@@ -210,6 +222,7 @@ mod test_get_balance_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();
@@ -224,6 +237,7 @@ mod test_get_balance_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();
@@ -246,6 +260,7 @@ mod test_get_balance_usecase {
             Network::Regtest,
             repository,
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();

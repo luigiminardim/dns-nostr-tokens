@@ -8,7 +8,7 @@ use crate::application::list_tokens_usecase::{ListTokensUsecase, ListTokensUseca
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
-use crate::domain::name_token_output::{ActiveTokenStatus, OwnedNameToken, TokenValidityStatus};
+use crate::domain::name_token_output::{ActiveTokenStatus, ListedNameToken, TokenValidityStatus};
 use crate::domain::zone_file::MAX_ZONE_FILE_BYTES;
 use bitcoin::hex::DisplayHex;
 use bitcoin::Denomination;
@@ -53,16 +53,18 @@ pub enum WalletCommand {
         /// Amount to send in BTC (decimal, up to 8 decimal places)
         amount_btc: String,
     },
-    /// Mint a new DNS-Nostr Token for a DNS label
+    /// Mint a new DNS-Nostr Token for a DNS label.
+    /// Rejects labels already globally registered on-chain or pending in this wallet;
+    /// concurrent mempool races between wallets resolve via First-is-Root upon confirmation.
     TokenMint {
         /// DNS label to mint (RFC-1034 lowercase ASCII)
         label: String,
     },
-    /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON.
-    /// Does not check global First-is-Root uniqueness or verify that a `nostr_pubkey` is publishable by this wallet.
+    /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON,
+    /// including each token's global First-is-Root `validity` (`"valid"`, `"non_root"`, or `"pending"`).
     TokenList,
-    /// Publish an RFC 1035 DNS zone file to Nostr for a confirmed DNS-Nostr Token.
-    /// Requires at least 1 Bitcoin confirmation. Nostr kind 1 events have 1-second
+    /// Publish an RFC 1035 DNS zone file to Nostr for the confirmed global valid root DNS-Nostr Token.
+    /// Requires at least 1 Bitcoin confirmation and global First-is-Root ownership. Nostr kind 1 events have 1-second
     /// `created_at` resolution, so two publishes within the same second may not replace each other.
     DnsPublish {
         /// DNS label to publish records for (RFC-1034 lowercase ASCII)
@@ -334,8 +336,9 @@ struct TokenListEntryDto {
     nostr_pubkey: Option<String>,
 }
 
-impl From<OwnedNameToken> for TokenListEntryDto {
-    fn from(token: OwnedNameToken) -> Self {
+impl From<ListedNameToken> for TokenListEntryDto {
+    fn from(entry: ListedNameToken) -> Self {
+        let token = entry.token;
         let bytes = token.label.as_bytes();
         let label = std::str::from_utf8(bytes)
             .ok()
@@ -349,7 +352,7 @@ impl From<OwnedNameToken> for TokenListEntryDto {
                 confirmations,
             } => ("confirmed", Some(block_height), confirmations),
         };
-        let validity = match token.validity {
+        let validity = match entry.validity {
             TokenValidityStatus::Valid => "valid",
             TokenValidityStatus::NonRoot => "non_root",
             TokenValidityStatus::Pending => "pending",
@@ -408,43 +411,62 @@ mod test_cli_controller {
         blockchain: Arc<dyn BlockchainPort>,
         nostr_relay: Arc<dyn NostrRelayPort>,
     ) -> CliController {
+        let name_token_service = std::sync::Arc::new(
+            name_token::NameTokenService::new(Box::new(
+                name_token::InMemoryNameTokenRepository::default(),
+            ))
+            .unwrap(),
+        );
         CliController::new(
             CreateWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             ImportWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             GetReceiveAddressUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             GetBalanceUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             SendBitcoinUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             MintTokenUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
+                Arc::clone(&name_token_service),
+            ),
             ListTokensUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
-                ),
-            PublishDnsUsecase::new(network, repository, blockchain, nostr_relay),
+                Arc::clone(&name_token_service),
+            ),
+            PublishDnsUsecase::new(
+                network,
+                repository,
+                blockchain,
+                name_token_service,
+                nostr_relay,
+            ),
         )
     }
 
@@ -653,7 +675,7 @@ mod test_cli_controller {
         );
 
         // Fund wallet during next sync.
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
             let fund_tx = Transaction {
@@ -694,7 +716,7 @@ mod test_cli_controller {
         );
 
         // Clear sync hook and send 0.25 BTC.
-        blockchain.set_sync_hook(|_| Ok(()));
+        blockchain.set_sync_hook(|_, _| Ok(()));
         let txid = run(
             &ctrl,
             wallet_command(WalletCommand::Send {
@@ -752,7 +774,7 @@ mod test_cli_controller {
         )
         .unwrap();
 
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
             let fund_tx = Transaction {
@@ -791,7 +813,7 @@ mod test_cli_controller {
             run(&ctrl, wallet_command(WalletCommand::Balance), "").unwrap(),
             "1"
         );
-        blockchain.set_sync_hook(|_| Ok(()));
+        blockchain.set_sync_hook(|_, _| Ok(()));
 
         let txid = run(
             &ctrl,
@@ -893,7 +915,7 @@ mod test_cli_controller {
         .unwrap();
 
         // Fund, mint, and confirm alice in block 2.
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
             let fund_tx = Transaction {
@@ -929,7 +951,7 @@ mod test_cli_controller {
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
         run(&ctrl, wallet_command(WalletCommand::Balance), "").unwrap();
-        blockchain.set_sync_hook(|_| Ok(()));
+        blockchain.set_sync_hook(|_, _| Ok(()));
         run(
             &ctrl,
             wallet_command(WalletCommand::TokenMint {
@@ -939,7 +961,7 @@ mod test_cli_controller {
         )
         .unwrap();
         let mint_tx = blockchain.broadcasted_txs()[0].clone();
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, name_token_service| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = Block {
                 header: Header {
@@ -953,6 +975,9 @@ mod test_cli_controller {
                 txdata: vec![mint_tx.clone()],
             };
             wallet
+                .apply_block_connected_to(&block2, 2, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            name_token_service
                 .apply_block_connected_to(&block2, 2, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });
@@ -1137,7 +1162,7 @@ mod test_cli_controller {
             .collect(),
         };
 
-        blockchain.set_sync_hook(move |wallet| {
+        blockchain.set_sync_hook(move |wallet, name_token_service| {
             let tip = wallet.latest_checkpoint().block_id();
             let block1 = Block {
                 header: Header {
@@ -1151,6 +1176,9 @@ mod test_cli_controller {
                 txdata: vec![tx_confirmed.clone()],
             };
             wallet
+                .apply_block_connected_to(&block1, 1, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            name_token_service
                 .apply_block_connected_to(&block1, 1, tip)
                 .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
         });

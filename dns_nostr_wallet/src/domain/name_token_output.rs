@@ -84,6 +84,14 @@ pub enum ActiveTokenStatus {
     Confirmed { block_height: u32, confirmations: u32 },
 }
 
+/// Global First-is-Root validity status of an active owned Name-Token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenValidityStatus {
+    Valid,
+    NonRoot,
+    Pending,
+}
+
 /// Pure domain read projection of an active owned Name-Token UTXO.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedNameToken {
@@ -91,6 +99,13 @@ pub struct OwnedNameToken {
     pub outpoint: OutPoint,
     pub status: ActiveTokenStatus,
     pub nostr_pubkey: Option<nostr_sdk::PublicKey>,
+}
+
+/// Owned Name-Token enriched with global First-is-Root validity status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedNameToken {
+    pub token: OwnedNameToken,
+    pub validity: TokenValidityStatus,
 }
 
 #[cfg(test)]

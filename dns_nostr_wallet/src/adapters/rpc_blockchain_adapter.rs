@@ -6,7 +6,9 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{
     jsonrpc, Auth, Client, RpcApi,
 };
 use bdk_bitcoind_rpc::Emitter;
+use bdk_wallet::chain::local_chain::LocalChain;
 use bitcoin::{Amount, BlockHash, FeeRate, Transaction, Txid};
+use name_token::NameTokenService;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -116,17 +118,25 @@ impl fmt::Debug for RpcBlockchainAdapter {
 }
 
 impl BlockchainPort for RpcBlockchainAdapter {
-    fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError> {
+    fn sync(
+        &self,
+        wallet: &mut DnsNostrWallet,
+        name_token_service: &NameTokenService,
+    ) -> Result<(), BlockchainError> {
         let client = self.client()?;
-        Self::verify_genesis(&client, wallet.genesis_hash())?;
+        let wallet_genesis = wallet.genesis_hash();
+        Self::verify_genesis(&client, wallet_genesis)?;
+        if let Some(stored_genesis) = name_token_service.genesis_hash() {
+            Self::check_genesis(wallet_genesis, stored_genesis)?;
+        }
 
-        let mut emitter = Emitter::new(
+        let mut wallet_emitter = Emitter::new(
             &client,
             wallet.latest_checkpoint(),
             0,
             std::iter::empty::<Arc<Transaction>>(),
         );
-        while let Some(emission) = emitter
+        while let Some(emission) = wallet_emitter
             .next_block()
             .map_err(|error| BlockchainError::Rpc(error.to_string()))?
         {
@@ -140,24 +150,54 @@ impl BlockchainPort for RpcBlockchainAdapter {
         }
 
         let unconfirmed = wallet.unconfirmed_txids();
-        if unconfirmed.is_empty() {
-            return Ok(());
-        }
-
-        let evicted_at = Self::unix_timestamp_now();
-        let mut evicted = Vec::new();
-        for txid in unconfirmed {
-            match client.get_mempool_entry(&txid) {
-                Ok(_) => {}
-                Err(error) if Self::is_not_in_mempool_error(&error) => {
-                    evicted.push((txid, evicted_at));
+        if !unconfirmed.is_empty() {
+            let evicted_at = Self::unix_timestamp_now();
+            let mut evicted = Vec::new();
+            for txid in unconfirmed {
+                match client.get_mempool_entry(&txid) {
+                    Ok(_) => {}
+                    Err(error) if Self::is_not_in_mempool_error(&error) => {
+                        evicted.push((txid, evicted_at));
+                    }
+                    Err(error) => return Err(BlockchainError::Rpc(error.to_string())),
                 }
-                Err(error) => return Err(BlockchainError::Rpc(error.to_string())),
+            }
+            if !evicted.is_empty() {
+                wallet.apply_evicted_txs(evicted);
             }
         }
-        if !evicted.is_empty() {
-            wallet.apply_evicted_txs(evicted);
+
+        let token_checkpoint = match name_token_service.tip() {
+            Some(tip) => tip,
+            None => LocalChain::from_genesis_hash(wallet_genesis).0.tip(),
+        };
+        let mut token_emitter = Emitter::new(
+            &client,
+            token_checkpoint,
+            0,
+            std::iter::empty::<Arc<Transaction>>(),
+        );
+        while let Some(emission) = token_emitter
+            .next_block()
+            .map_err(|error| BlockchainError::Rpc(error.to_string()))?
+        {
+            name_token_service
+                .apply_block_connected_to(
+                    &emission.block,
+                    emission.block_height(),
+                    emission.connected_to(),
+                )
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
         }
+
+        let wallet_tip = wallet.latest_checkpoint().block_id();
+        let token_tip = name_token_service.tip().map(|cp| cp.block_id());
+        if Some(wallet_tip) != token_tip {
+            return Err(BlockchainError::ChainUpdate(format!(
+                "wallet tip ({wallet_tip:?}) diverged from global Name-Token index tip ({token_tip:?}) during sync"
+            )));
+        }
+
         Ok(())
     }
 

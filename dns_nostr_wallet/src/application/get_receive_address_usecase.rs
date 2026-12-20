@@ -4,6 +4,7 @@ use crate::domain::name_token_wallet_repository::{
 };
 use bdk_wallet::AddressInfo;
 use bitcoin::Network;
+use name_token::NameTokenService;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ pub struct GetReceiveAddressUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +33,13 @@ impl GetReceiveAddressUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -51,7 +55,7 @@ impl GetReceiveAddressUsecase {
             });
         }
 
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         let info = wallet.reveal_next_bitcoin_address();
         self.repository.save(&mut wallet)?;
         Ok(info)
@@ -114,6 +118,13 @@ mod test_get_receive_address_usecase {
         Arc::new(repository)
     }
 
+    fn in_memory_name_token_service() -> Arc<NameTokenService> {
+        Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn reveals_and_persists_sequential_addresses() {
         let repository = init_wallet(Network::Bitcoin);
@@ -122,6 +133,7 @@ mod test_get_receive_address_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         );
 
         let first = use_case.execute().unwrap();
@@ -148,7 +160,8 @@ mod test_get_receive_address_usecase {
                 network,
                 repository,
                 Arc::new(FakeBlockchain::new()),
-                )
+                in_memory_name_token_service(),
+            )
             .execute()
             .unwrap();
             assert_eq!(info.index, 0);
@@ -171,6 +184,7 @@ mod test_get_receive_address_usecase {
             Network::Bitcoin,
             repository,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();
@@ -194,6 +208,7 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             Arc::clone(&repository),
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap_err();
@@ -208,6 +223,7 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
+            in_memory_name_token_service(),
         )
         .execute()
         .unwrap();
@@ -223,6 +239,7 @@ mod test_get_receive_address_usecase {
             Network::Regtest,
             repository,
             Arc::new(FakeBlockchain::new()),
+            in_memory_name_token_service(),
         )
         .execute();
         assert_eq!(result, Err(GetReceiveAddressUsecaseError::WalletNotFound));

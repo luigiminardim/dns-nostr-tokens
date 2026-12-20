@@ -1,10 +1,9 @@
 use crate::label::Label;
 use crate::name_token::NameToken;
-use crate::name_token_repository::NameTokenRepository;
-use async_trait::async_trait;
+use crate::name_token_repository::{NameTokenRepository, NameTokenRepositoryError};
 use bdk_chain::BlockId;
 use bitcoin::{BlockHash, OutPoint};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
 pub struct InMemoryNameTokenRepository {
@@ -17,34 +16,47 @@ struct InMemoryState {
     name_tokens: Vec<NameToken>,
 }
 
-#[async_trait]
+impl InMemoryNameTokenRepository {
+    fn lock_state(&self) -> Result<MutexGuard<'_, InMemoryState>, NameTokenRepositoryError> {
+        self.state
+            .lock()
+            .map_err(|_| NameTokenRepositoryError::CorruptedState("repository mutex poisoned".to_string()))
+    }
+}
+
 impl NameTokenRepository for InMemoryNameTokenRepository {
-    async fn get_name_token_by_outpoint(&self, outpoint: OutPoint) -> Option<NameToken> {
-        let state = self.state.lock().unwrap();
-        state
+    fn get_name_token_by_outpoint(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<NameToken>, NameTokenRepositoryError> {
+        let state = self.lock_state()?;
+        Ok(state
             .name_tokens
             .iter()
             .find(|name_token| name_token.last_outpoint() == outpoint)
-            .cloned()
+            .cloned())
     }
 
-    async fn get_name_tokens_by_label(&self, label: &Label) -> Vec<NameToken> {
-        let state = self.state.lock().unwrap();
-        state
+    fn get_name_tokens_by_label(
+        &self,
+        label: &Label,
+    ) -> Result<Vec<NameToken>, NameTokenRepositoryError> {
+        let state = self.lock_state()?;
+        Ok(state
             .name_tokens
             .iter()
             .filter(|nt| nt.label() == label)
             .cloned()
-            .collect()
+            .collect())
     }
 
-    async fn save_block_updates(
+    fn save_block_updates(
         &self,
         block_hash: BlockHash,
         height: u32,
         updated_name_tokens: &[NameToken],
-    ) {
-        let mut state = self.state.lock().unwrap();
+    ) -> Result<(), NameTokenRepositoryError> {
+        let mut state = self.lock_state()?;
         for updated in updated_name_tokens {
             let outpoint = updated.first_position().outpoint();
             if let Some(pos) = state
@@ -58,21 +70,29 @@ impl NameTokenRepository for InMemoryNameTokenRepository {
             }
         }
         state.chain.push(BlockId { height, hash: block_hash });
+        Ok(())
     }
 
-    async fn get_name_tokens_by_block(&self, block_id: BlockId) -> Vec<NameToken> {
-        let state = self.state.lock().unwrap();
-        state
+    fn get_name_tokens_by_block(
+        &self,
+        block_id: BlockId,
+    ) -> Result<Vec<NameToken>, NameTokenRepositoryError> {
+        let state = self.lock_state()?;
+        Ok(state
             .name_tokens
             .iter()
             .filter(|nt| nt.last_position().block_id() == block_id)
             .cloned()
-            .collect()
+            .collect())
     }
 
-    async fn undo_block_updates(&self, block_id: BlockId, updated_name_tokens: &[NameToken]) {
-        let mut state = self.state.lock().unwrap();
-        
+    fn undo_block_updates(
+        &self,
+        block_id: BlockId,
+        updated_name_tokens: &[NameToken],
+    ) -> Result<(), NameTokenRepositoryError> {
+        let mut state = self.lock_state()?;
+
         state.chain.retain(|&id| id != block_id);
         state.name_tokens.retain(|nt| nt.last_position().block_id() != block_id);
 
@@ -88,10 +108,11 @@ impl NameTokenRepository for InMemoryNameTokenRepository {
                 state.name_tokens.push(updated.clone());
             }
         }
+        Ok(())
     }
 
-    async fn get_chain(&self) -> Vec<BlockId> {
-        let state = self.state.lock().unwrap();
-        state.chain.clone()
+    fn get_chain(&self) -> Result<Vec<BlockId>, NameTokenRepositoryError> {
+        let state = self.lock_state()?;
+        Ok(state.chain.clone())
     }
 }

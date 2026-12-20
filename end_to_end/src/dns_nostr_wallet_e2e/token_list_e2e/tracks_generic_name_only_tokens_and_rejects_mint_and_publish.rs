@@ -189,7 +189,7 @@ pub fn run(
         return Err("expected duplicate token-mint to fail for active name-only token".to_string());
     }
     let dup_err = String::from_utf8_lossy(&dup_out.stderr);
-    if !dup_err.contains("already holds an active token") {
+    if !dup_err.contains("already globally registered on-chain") {
         return Err(format!("unexpected duplicate mint stderr: {dup_err}"));
     }
 

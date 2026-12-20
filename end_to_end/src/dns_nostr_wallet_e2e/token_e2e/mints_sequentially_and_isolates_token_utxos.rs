@@ -23,10 +23,12 @@ pub fn run(
     let initial_funding = Amount::from_btc(1.0).unwrap();
     bitcoin_client.fund_address(&minter_addr, initial_funding)?;
 
-    let tx1_str = wallet_cli.run_ok(minter_dir.path(), &["wallet", "token-mint", "alice"], None)?;
+    let alice_label = crate::dns_nostr_server_e2e::utils::labels::unique_label("alice").to_string();
+    let tx1_str = wallet_cli.run_ok(minter_dir.path(), &["wallet", "token-mint", &alice_label], None)?;
     let tx1_id = parse_bare_txid(&tx1_str)?;
 
-    let tx2_str = wallet_cli.run_ok(minter_dir.path(), &["wallet", "token-mint", "bob"], None)?;
+    let bob_label = crate::dns_nostr_server_e2e::utils::labels::unique_label("bob").to_string();
+    let tx2_str = wallet_cli.run_ok(minter_dir.path(), &["wallet", "token-mint", &bob_label], None)?;
     let tx2_id = parse_bare_txid(&tx2_str)?;
     if tx2_id == tx1_id {
         return Err(format!("expected distinct mint txids, both were `{tx1_id}`"));
@@ -90,8 +92,8 @@ pub fn run(
         .first()
         .ok_or_else(|| format!("mint tx `{tx2_id}` has no output 0"))?;
 
-    let alice_p2pkh = verify_minted_output(alice_out0, "alice")?;
-    let bob_p2pkh = verify_minted_output(bob_out0, "bob")?;
+    let alice_p2pkh = verify_minted_output(alice_out0, &alice_label)?;
+    let bob_p2pkh = verify_minted_output(bob_out0, &bob_label)?;
     if alice_p2pkh == bob_p2pkh {
         return Err(
             "expected sequential mints to lock output[0] with distinct P2PKH scripts".to_string(),

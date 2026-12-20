@@ -4,6 +4,7 @@ use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
 use bitcoin::{Address, Amount, Denomination, Network, Txid};
+use name_token::NameTokenService;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ pub struct SendBitcoinUsecase {
     network: Network,
     repository: Arc<dyn NameTokenWalletRepository>,
     blockchain: Arc<dyn BlockchainPort>,
+    name_token_service: Arc<NameTokenService>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +52,13 @@ impl SendBitcoinUsecase {
         network: Network,
         repository: Arc<dyn NameTokenWalletRepository>,
         blockchain: Arc<dyn BlockchainPort>,
-        ) -> Self {
+        name_token_service: Arc<NameTokenService>,
+    ) -> Self {
         Self {
             network,
             repository,
             blockchain,
+            name_token_service,
         }
     }
 
@@ -73,7 +77,7 @@ impl SendBitcoinUsecase {
             });
         }
 
-        self.blockchain.sync(&mut wallet)?;
+        self.blockchain.sync(&mut wallet, &self.name_token_service)?;
         // Pre-broadcast save preserves sync progress before fee estimation / tx build / broadcast.
         self.repository.save(&mut wallet)?;
 
@@ -317,6 +321,13 @@ mod test_send_bitcoin_usecase {
         Arc::new(repo)
     }
 
+    fn in_memory_name_token_service() -> Arc<NameTokenService> {
+        Arc::new(
+            NameTokenService::new(Box::new(name_token::InMemoryNameTokenRepository::default()))
+                .unwrap(),
+        )
+    }
+
     #[test]
     fn validates_address_network_amount_and_dust_with_zero_rpc_calls() {
         let repo: Arc<dyn NameTokenWalletRepository> =
@@ -326,6 +337,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         );
         let valid_regtest_addr = recipient_address(Network::Regtest);
 
@@ -367,6 +379,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             empty_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute(&valid_regtest_addr, "0.1")
         .unwrap_err();
@@ -377,6 +390,7 @@ mod test_send_bitcoin_usecase {
             Network::Bitcoin,
             regtest_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute(MAINNET_ADDRESS, "0.1")
         .unwrap_err();
@@ -394,7 +408,7 @@ mod test_send_bitcoin_usecase {
     fn insufficient_funds_reports_immature_coinbase_and_preserves_pre_broadcast_sync() {
         let repo = init_funded_wallet(Amount::from_btc(50.0).unwrap(), true);
         let blockchain = Arc::new(FakeBlockchain::new());
-        blockchain.set_sync_hook(|wallet| {
+        blockchain.set_sync_hook(|wallet, _| {
             let tip = wallet.latest_checkpoint().block_id();
             let block2 = Block {
                 header: Header {
@@ -416,6 +430,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute(&recipient_address(Network::Regtest), "1.0")
         .unwrap_err();
@@ -446,6 +461,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             blockchain,
+            in_memory_name_token_service(),
         )
         .execute(&recipient_address(Network::Regtest), "0.25")
         .unwrap_err();
@@ -474,6 +490,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             failing_repo,
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         )
         .execute(&recipient_address(Network::Regtest), "0.25")
         .unwrap_err();
@@ -498,6 +515,7 @@ mod test_send_bitcoin_usecase {
             Network::Regtest,
             Arc::clone(&repo),
             Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+            in_memory_name_token_service(),
         );
 
         let recipient = recipient_address(Network::Regtest);

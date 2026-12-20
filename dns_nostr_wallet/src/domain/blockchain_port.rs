@@ -1,5 +1,6 @@
 use crate::domain::dns_nostr_wallet::DnsNostrWallet;
 use bitcoin::{BlockHash, FeeRate, Transaction, Txid};
+use name_token::NameTokenService;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,9 +32,14 @@ impl std::error::Error for BlockchainError {}
 
 /// Synchronous blockchain port abstracting Bitcoin Core JSON-RPC operations.
 pub trait BlockchainPort {
-    /// Verifies the node's genesis hash, streams confirmed blocks from the wallet's persisted
-    /// checkpoint, and reconciles evicted wallet-originated unconfirmed transactions.
-    fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError>;
+    /// Verifies the node's genesis hash, streams confirmed blocks from the wallet's and
+    /// global Name-Token index's persisted checkpoints, and reconciles evicted wallet-originated
+    /// unconfirmed transactions.
+    fn sync(
+        &self,
+        wallet: &mut DnsNostrWallet,
+        name_token_service: &NameTokenService,
+    ) -> Result<(), BlockchainError>;
 
     /// Estimates a transaction fee rate with automatic fallbacks to node mempool minimums.
     fn estimate_fee_rate(&self) -> Result<FeeRate, BlockchainError>;
@@ -48,7 +54,9 @@ pub struct FakeBlockchain {
 }
 
 #[cfg(test)]
-type SyncHook = Box<dyn FnMut(&mut DnsNostrWallet) -> Result<(), BlockchainError> + Send>;
+type SyncHook = Box<
+    dyn FnMut(&mut DnsNostrWallet, &NameTokenService) -> Result<(), BlockchainError> + Send,
+>;
 
 #[cfg(test)]
 struct FakeBlockchainState {
@@ -79,13 +87,15 @@ impl FakeBlockchain {
 
     pub fn set_sync_hook<F>(&self, hook: F)
     where
-        F: FnMut(&mut DnsNostrWallet) -> Result<(), BlockchainError> + Send + 'static,
+        F: FnMut(&mut DnsNostrWallet, &NameTokenService) -> Result<(), BlockchainError>
+            + Send
+            + 'static,
     {
         self.state.lock().unwrap().sync_hook = Some(Box::new(hook));
     }
 
     pub fn set_sync_error(&self, error: BlockchainError) {
-        self.set_sync_hook(move |_| Err(error.clone()));
+        self.set_sync_hook(move |_, _| Err(error.clone()));
     }
 
     pub fn set_fee_rate_result(&self, result: Result<FeeRate, BlockchainError>) {
@@ -122,11 +132,15 @@ impl Default for FakeBlockchain {
 
 #[cfg(test)]
 impl BlockchainPort for FakeBlockchain {
-    fn sync(&self, wallet: &mut DnsNostrWallet) -> Result<(), BlockchainError> {
+    fn sync(
+        &self,
+        wallet: &mut DnsNostrWallet,
+        name_token_service: &NameTokenService,
+    ) -> Result<(), BlockchainError> {
         let mut state = self.state.lock().unwrap();
         state.sync_calls += 1;
         if let Some(hook) = state.sync_hook.as_mut() {
-            hook(wallet)
+            hook(wallet, name_token_service)
         } else {
             Ok(())
         }

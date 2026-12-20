@@ -15,7 +15,7 @@ use dns_nostr_wallet::application::send_bitcoin_usecase::SendBitcoinUsecase;
 use dns_nostr_wallet::domain::blockchain_port::BlockchainPort;
 use dns_nostr_wallet::domain::name_token_wallet_repository::NameTokenWalletRepository;
 use dns_nostr_wallet::domain::nostr_relay_port::NostrRelayPort;
-use dns_nostr_wallet::domain::sync_service::SyncService;
+use name_token::{sqlite::SqliteNameTokenRepository, NameTokenService};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -26,6 +26,15 @@ fn main() -> ExitCode {
         Err(error) => return fail(error),
     };
 
+    let name_token_repository = match SqliteNameTokenRepository::open(config.name_tokens_db_path()) {
+        Ok(repository) => Box::new(repository),
+        Err(error) => return fail(error),
+    };
+    let name_token_service = match NameTokenService::new(name_token_repository) {
+        Ok(service) => Arc::new(service),
+        Err(error) => return fail(error),
+    };
+
     let repository: Arc<dyn NameTokenWalletRepository> =
         Arc::new(SqliteNameTokenWalletRepository::open(config.db_path()));
     let blockchain: Arc<dyn BlockchainPort> = Arc::new(RpcBlockchainAdapter::new(
@@ -33,7 +42,6 @@ fn main() -> ExitCode {
         &config.bitcoin_rpc_user,
         &config.bitcoin_rpc_password,
     ));
-    let sync_service = Arc::new(SyncService);
     let nostr_relay: Arc<dyn NostrRelayPort> =
         Arc::new(NostrSdkRelayAdapter::new(config.nostr_relay_url.clone()));
 
@@ -42,49 +50,49 @@ fn main() -> ExitCode {
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         ImportWalletUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         GetReceiveAddressUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         GetBalanceUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         SendBitcoinUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         MintTokenUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         ListTokensUsecase::new(
             config.network,
             Arc::clone(&repository),
             Arc::clone(&blockchain),
-            Arc::clone(&sync_service),
+            Arc::clone(&name_token_service),
         ),
         PublishDnsUsecase::new(
             config.network,
             repository,
             blockchain,
-            sync_service,
+            name_token_service,
             nostr_relay,
         ),
     );
