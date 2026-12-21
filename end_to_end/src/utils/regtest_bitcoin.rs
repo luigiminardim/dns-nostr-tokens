@@ -76,6 +76,28 @@ impl RegtestBitcoinClient {
         Self::parse_txid(&raw_txid)
     }
 
+    pub fn invalidate_block(&self, block_hash: &BlockHash) -> Result<(), String> {
+        let hash_str = block_hash.to_string();
+        self.just
+            .run(&["bitcoin-cli", "invalidateblock", &hash_str])?;
+        Ok(())
+    }
+
+    pub fn estimate_fee_rate(&self) -> Result<bitcoin::FeeRate, String> {
+        let raw_smart = self
+            .just
+            .run(&["bitcoin-cli", "estimatesmartfee", "2", "ECONOMICAL"])?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw_smart).map_err(|e| format!("estimatesmartfee json: {e}"))?;
+        let feerate_btc_per_kvb = parsed
+            .get("feerate")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.00001);
+        let sat_per_kvb = (feerate_btc_per_kvb * 100_000_000.0).ceil() as u64;
+        let sat_per_kwu = sat_per_kvb.div_ceil(4).max(250);
+        Ok(bitcoin::FeeRate::from_sat_per_kwu(sat_per_kwu))
+    }
+
     pub fn parse_regtest_address(raw: &str) -> Result<Address, String> {
         Address::from_str(raw.trim())
             .map_err(|error| format!("invalid regtest address `{raw}`: {error}"))?

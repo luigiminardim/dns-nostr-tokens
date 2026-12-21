@@ -1,5 +1,6 @@
 mod import_recovers_token_and_updates_dns;
 mod mint_publish_and_resolve_dns;
+mod transfer_revokes_dns_and_resolves_nxdomain;
 
 use crate::dns_nostr_server_e2e::utils::{dns_client::DnsClient, server_process::ManagedServer};
 use crate::dns_nostr_wallet_e2e::utils::wallet_cli::WalletCli;
@@ -45,6 +46,16 @@ async fn run_scenarios(
         "wallet_server::import_recovers_token_and_updates_dns",
         import_recovers_token_and_updates_dns::run(config, dns_client, wallet_cli, bitcoin_client)
             .await,
+    )?;
+    passed += report_step(
+        "wallet_server::transfer_revokes_dns_and_resolves_nxdomain",
+        transfer_revokes_dns_and_resolves_nxdomain::run(
+            config,
+            dns_client,
+            wallet_cli,
+            bitcoin_client,
+        )
+        .await,
     )?;
     Ok(passed)
 }

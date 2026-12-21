@@ -3,11 +3,15 @@ use crate::application::get_balance_usecase::{GetBalanceUsecase, GetBalanceUseca
 use crate::application::get_receive_address_usecase::{
     GetReceiveAddressUsecase, GetReceiveAddressUsecaseError,
 };
+use crate::application::get_token_address_usecase::{
+    GetTokenAddressUsecase, GetTokenAddressUsecaseError,
+};
 use crate::application::import_wallet_usecase::{ImportWalletUsecase, ImportWalletUsecaseError};
 use crate::application::list_tokens_usecase::{ListTokensUsecase, ListTokensUsecaseError};
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
+use crate::application::send_token_usecase::{SendTokenUsecase, SendTokenUsecaseError};
 use crate::domain::name_token_output::{ActiveTokenStatus, ListedNameToken, TokenValidityStatus};
 use crate::domain::zone_file::MAX_ZONE_FILE_BYTES;
 use bitcoin::hex::DisplayHex;
@@ -60,6 +64,18 @@ pub enum WalletCommand {
         /// DNS label to mint (RFC-1034 lowercase ASCII)
         label: String,
     },
+    /// Sync with Bitcoin Core and print the current unused Name-Token receive address
+    /// (`name-token:<p2pkh-address>`) without incrementing the derivation index
+    TokenAddress,
+    /// Transfer a confirmed wallet-owned Name-Token to a `name-token:<p2pkh-address>` recipient.
+    /// WARNING: transferring strips all protocol sections (including the `dns-nostr` binding),
+    /// even on self-transfers, until `token-update` is implemented.
+    TokenSend {
+        /// Recipient Name-Token address (`name-token:<p2pkh-address>`)
+        recipient: String,
+        /// UTF-8 Name-Token label to transfer (0..=520 bytes)
+        label: String,
+    },
     /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON,
     /// including each token's global First-is-Root `validity` (`"valid"`, `"non_root"`, or `"pending"`).
     TokenList,
@@ -80,9 +96,11 @@ pub enum CliControllerError {
     CreateWallet(CreateWalletUsecaseError),
     ImportWallet(ImportWalletUsecaseError),
     GetReceiveAddress(GetReceiveAddressUsecaseError),
+    GetTokenAddress(GetTokenAddressUsecaseError),
     GetBalance(GetBalanceUsecaseError),
     SendBitcoin(SendBitcoinUsecaseError),
     MintToken(MintTokenUsecaseError),
+    SendToken(SendTokenUsecaseError),
     ListTokens(ListTokensUsecaseError),
     PublishDns(PublishDnsUsecaseError),
     Serialization(String),
@@ -92,40 +110,28 @@ pub enum CliControllerError {
     InvalidZoneFileUtf8 { path: PathBuf },
 }
 
+/// Application use cases wired into `CliController`.
+pub struct WalletUsecases {
+    pub create_wallet: CreateWalletUsecase,
+    pub import_wallet: ImportWalletUsecase,
+    pub get_receive_address: GetReceiveAddressUsecase,
+    pub get_token_address: GetTokenAddressUsecase,
+    pub get_balance: GetBalanceUsecase,
+    pub send_bitcoin: SendBitcoinUsecase,
+    pub mint_token: MintTokenUsecase,
+    pub send_token: SendTokenUsecase,
+    pub list_tokens: ListTokensUsecase,
+    pub publish_dns: PublishDnsUsecase,
+}
+
 /// Translates parsed commands into use-case calls and use-case results into output text.
 pub struct CliController {
-    create_wallet: CreateWalletUsecase,
-    import_wallet: ImportWalletUsecase,
-    get_receive_address: GetReceiveAddressUsecase,
-    get_balance: GetBalanceUsecase,
-    send_bitcoin: SendBitcoinUsecase,
-    mint_token: MintTokenUsecase,
-    list_tokens: ListTokensUsecase,
-    publish_dns: PublishDnsUsecase,
+    usecases: WalletUsecases,
 }
 
 impl CliController {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        create_wallet: CreateWalletUsecase,
-        import_wallet: ImportWalletUsecase,
-        get_receive_address: GetReceiveAddressUsecase,
-        get_balance: GetBalanceUsecase,
-        send_bitcoin: SendBitcoinUsecase,
-        mint_token: MintTokenUsecase,
-        list_tokens: ListTokensUsecase,
-        publish_dns: PublishDnsUsecase,
-    ) -> Self {
-        Self {
-            create_wallet,
-            import_wallet,
-            get_receive_address,
-            get_balance,
-            send_bitcoin,
-            mint_token,
-            list_tokens,
-            publish_dns,
-        }
+    pub fn new(usecases: WalletUsecases) -> Self {
+        Self { usecases }
     }
 
     pub fn execute(
@@ -153,6 +159,8 @@ impl CliController {
                 amount_btc,
             } => self.send(&address, &amount_btc),
             WalletCommand::TokenMint { label } => self.mint_token(&label),
+            WalletCommand::TokenAddress => self.token_address(),
+            WalletCommand::TokenSend { recipient, label } => self.token_send(&recipient, &label),
             WalletCommand::TokenList => self.token_list(),
             WalletCommand::DnsPublish { label, zone_file } => {
                 self.dns_publish(&label, zone_file)
@@ -161,7 +169,7 @@ impl CliController {
     }
 
     fn create(&self) -> Result<String, CliControllerError> {
-        let mnemonic = self.create_wallet.execute()?;
+        let mnemonic = self.usecases.create_wallet.execute()?;
         Ok(format!(
             "Wallet created. Write down this seed phrase and keep it safe:\n{mnemonic}"
         ))
@@ -177,32 +185,42 @@ impl CliController {
         } else {
             words.join(" ")
         };
-        self.import_wallet.execute(&phrase)?;
+        self.usecases.import_wallet.execute(&phrase)?;
         Ok("Wallet imported.".to_string())
     }
 
     fn address(&self) -> Result<String, CliControllerError> {
-        let info = self.get_receive_address.execute()?;
+        let info = self.usecases.get_receive_address.execute()?;
         Ok(info.address.to_string())
     }
 
+    fn token_address(&self) -> Result<String, CliControllerError> {
+        let address = self.usecases.get_token_address.execute()?;
+        Ok(address.to_string())
+    }
+
     fn balance(&self) -> Result<String, CliControllerError> {
-        let amount = self.get_balance.execute()?;
+        let amount = self.usecases.get_balance.execute()?;
         Ok(amount.to_string_in(Denomination::Bitcoin))
     }
 
     fn send(&self, address: &str, amount_btc: &str) -> Result<String, CliControllerError> {
-        let txid = self.send_bitcoin.execute(address, amount_btc)?;
+        let txid = self.usecases.send_bitcoin.execute(address, amount_btc)?;
         Ok(txid.to_string())
     }
 
     fn mint_token(&self, label: &str) -> Result<String, CliControllerError> {
-        let txid = self.mint_token.execute(label)?;
+        let txid = self.usecases.mint_token.execute(label)?;
+        Ok(txid.to_string())
+    }
+
+    fn token_send(&self, recipient: &str, label: &str) -> Result<String, CliControllerError> {
+        let txid = self.usecases.send_token.execute(recipient, label)?;
         Ok(txid.to_string())
     }
 
     fn token_list(&self) -> Result<String, CliControllerError> {
-        let tokens = self.list_tokens.execute()?;
+        let tokens = self.usecases.list_tokens.execute()?;
         let entries: Vec<TokenListEntryDto> =
             tokens.into_iter().map(TokenListEntryDto::from).collect();
         serde_json::to_string(&entries)
@@ -229,7 +247,7 @@ impl CliController {
         }
         let raw_zone = String::from_utf8(bytes)
             .map_err(|_| CliControllerError::InvalidZoneFileUtf8 { path })?;
-        let event_id = self.publish_dns.execute(label, &raw_zone)?;
+        let event_id = self.usecases.publish_dns.execute(label, &raw_zone)?;
         Ok(event_id.to_hex())
     }
 
@@ -260,6 +278,12 @@ impl From<GetReceiveAddressUsecaseError> for CliControllerError {
     }
 }
 
+impl From<GetTokenAddressUsecaseError> for CliControllerError {
+    fn from(error: GetTokenAddressUsecaseError) -> Self {
+        Self::GetTokenAddress(error)
+    }
+}
+
 impl From<GetBalanceUsecaseError> for CliControllerError {
     fn from(error: GetBalanceUsecaseError) -> Self {
         Self::GetBalance(error)
@@ -275,6 +299,12 @@ impl From<SendBitcoinUsecaseError> for CliControllerError {
 impl From<MintTokenUsecaseError> for CliControllerError {
     fn from(error: MintTokenUsecaseError) -> Self {
         Self::MintToken(error)
+    }
+}
+
+impl From<SendTokenUsecaseError> for CliControllerError {
+    fn from(error: SendTokenUsecaseError) -> Self {
+        Self::SendToken(error)
     }
 }
 
@@ -296,9 +326,11 @@ impl fmt::Display for CliControllerError {
             Self::CreateWallet(error) => write!(formatter, "{error}"),
             Self::ImportWallet(error) => write!(formatter, "{error}"),
             Self::GetReceiveAddress(error) => write!(formatter, "{error}"),
+            Self::GetTokenAddress(error) => write!(formatter, "{error}"),
             Self::GetBalance(error) => write!(formatter, "{error}"),
             Self::SendBitcoin(error) => write!(formatter, "{error}"),
             Self::MintToken(error) => write!(formatter, "{error}"),
+            Self::SendToken(error) => write!(formatter, "{error}"),
             Self::ListTokens(error) => write!(formatter, "{error}"),
             Self::PublishDns(error) => write!(formatter, "{error}"),
             Self::Serialization(error) => write!(formatter, "failed to serialize JSON output: {error}"),
@@ -417,57 +449,69 @@ mod test_cli_controller {
             ))
             .unwrap(),
         );
-        CliController::new(
-            CreateWalletUsecase::new(
+        CliController::new(WalletUsecases {
+            create_wallet: CreateWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            ImportWalletUsecase::new(
+            import_wallet: ImportWalletUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            GetReceiveAddressUsecase::new(
+            get_receive_address: GetReceiveAddressUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            GetBalanceUsecase::new(
+            get_token_address: GetTokenAddressUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            SendBitcoinUsecase::new(
+            get_balance: GetBalanceUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            MintTokenUsecase::new(
+            send_bitcoin: SendBitcoinUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            ListTokensUsecase::new(
+            mint_token: MintTokenUsecase::new(
                 network,
                 Arc::clone(&repository),
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
-            PublishDnsUsecase::new(
+            send_token: SendTokenUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&name_token_service),
+            ),
+            list_tokens: ListTokensUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&name_token_service),
+            ),
+            publish_dns: PublishDnsUsecase::new(
                 network,
                 repository,
                 blockchain,
                 name_token_service,
                 nostr_relay,
             ),
-        )
+        })
     }
 
     fn controller_for(
@@ -531,6 +575,23 @@ mod test_cli_controller {
             parse(&["wallet", "token-list"]).unwrap(),
             wallet_command(WalletCommand::TokenList)
         );
+        assert_eq!(
+            parse(&["wallet", "token-address"]).unwrap(),
+            wallet_command(WalletCommand::TokenAddress)
+        );
+        assert_eq!(
+            parse(&[
+                "wallet",
+                "token-send",
+                "name-token:mtZEqSJy671ckaEjDptKD6xu6yzRsxcZsH",
+                "alice"
+            ])
+            .unwrap(),
+            wallet_command(WalletCommand::TokenSend {
+                recipient: "name-token:mtZEqSJy671ckaEjDptKD6xu6yzRsxcZsH".into(),
+                label: "alice".into(),
+            })
+        );
     }
 
     #[test]
@@ -547,6 +608,23 @@ mod test_cli_controller {
         assert!(parse(&["wallet", "token-list", "--all"]).is_err());
         assert!(parse(&["wallet", "token-list", "--offline"]).is_err());
         assert!(parse(&["wallet", "token-list", "extra"]).is_err());
+        assert!(parse(&["wallet", "token-address", "--index", "0"]).is_err());
+        assert!(parse(&[
+            "wallet",
+            "token-send",
+            "name-token:mtZEqSJy671ckaEjDptKD6xu6yzRsxcZsH",
+            "alice",
+            "--yes"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "wallet",
+            "token-send",
+            "name-token:mtZEqSJy671ckaEjDptKD6xu6yzRsxcZsH",
+            "alice",
+            "--dry-run"
+        ])
+        .is_err());
         assert!(parse(&["nonsense"]).is_err());
     }
 
@@ -1233,5 +1311,48 @@ mod test_cli_controller {
 
         assert_eq!(items[8]["label"], "0xdeadbeef");
         assert_eq!(items[8]["label_hex"], "30786465616462656566");
+    }
+
+    #[test]
+    fn token_address_and_token_send_format_outputs_and_propagate_errors() {
+        let repository = in_memory_repository();
+        let blockchain = Arc::new(FakeBlockchain::new());
+        let ctrl = controller_for(
+            Network::Regtest,
+            Arc::clone(&repository),
+            Arc::clone(&blockchain) as Arc<dyn BlockchainPort>,
+        );
+
+        let err = run(&ctrl, wallet_command(WalletCommand::TokenAddress), "").unwrap_err();
+        assert!(matches!(
+            err,
+            CliControllerError::GetTokenAddress(GetTokenAddressUsecaseError::WalletNotFound)
+        ));
+
+        let send_err = run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenSend {
+                recipient: "bcrt1qinvalid".into(),
+                label: "alice".into(),
+            }),
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            send_err,
+            CliControllerError::SendToken(SendTokenUsecaseError::InvalidRecipient(_))
+        ));
+
+        run(
+            &ctrl,
+            wallet_command(WalletCommand::Import { mnemonic: vec![] }),
+            MNEMONIC,
+        )
+        .unwrap();
+
+        let token_addr = run(&ctrl, wallet_command(WalletCommand::TokenAddress), "").unwrap();
+        assert!(token_addr.starts_with("name-token:"), "{token_addr}");
+        let token_addr_2 = run(&ctrl, wallet_command(WalletCommand::TokenAddress), "").unwrap();
+        assert_eq!(token_addr, token_addr_2);
     }
 }

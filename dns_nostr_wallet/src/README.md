@@ -5,7 +5,7 @@ Crate root of `dns_nostr_wallet`. `lib.rs` exposes the three layers (dependencie
 
 ## Interface
 - [`lib.rs`](./lib.rs): `pub mod adapters`, `pub mod application`, `pub mod domain`.
-- [`main.rs`](./main.rs): `main() -> ExitCode` (parses `Cli`, loads `EnvironmentConfig`, opens `name_token::sqlite::SqliteNameTokenRepository::open(config.name_tokens_db_path())`, constructs `Arc<NameTokenService>`, lazy `SqliteNameTokenWalletRepository::open(config.db_path())`, `RpcBlockchainAdapter`, `NostrSdkRelayAdapter`, all eight use cases including `MintTokenUsecase`, `ListTokensUsecase`, and `PublishDnsUsecase`, and `CliController`, prints the result), private `fail`.
+- [`main.rs`](./main.rs): `main() -> ExitCode` (parses `Cli`, loads `EnvironmentConfig`, opens `name_token::sqlite::SqliteNameTokenRepository::open(config.name_tokens_db_path())`, constructs `Arc<NameTokenService>`, lazy `SqliteNameTokenWalletRepository::open(config.db_path())`, `RpcBlockchainAdapter`, `NostrSdkRelayAdapter`, all ten use cases bundled into `WalletUsecases`, and `CliController`, prints the result), private `fail`.
 - [adapters](./adapters/README.md) — config, Bitcoin Core RPC adapter, lazy SQLite repository adapter, and CLI controller.
 - [application](./application/README.md) — use cases.
 - [domain](./domain/README.md) — `DnsNostrWallet` aggregate root, `NameTokenOutput` / `TokenOutputStatus` / `OwnedNameToken` / `ListedNameToken` / `TokenValidityStatus` / `ActiveTokenStatus`, `ZoneFile`, `KeyDerivationPolicy`, `BlockchainPort`, `NostrRelayPort`, and `NameTokenWalletRepository`.

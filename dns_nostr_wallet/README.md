@@ -8,8 +8,8 @@ Dependencies (`Cargo.toml`): `bdk_bitcoind_rpc` (workspace), `bdk_wallet` (`2.3`
 ## Subdirectories & System Boundaries
 - src: [./src/README.md](./src/README.md) - crate root, `main` composition root and layer declarations.
 - src/adapters: [./src/adapters/README.md](./src/adapters/README.md) - `EnvironmentConfig`, `RpcBlockchainAdapter`, `NostrSdkRelayAdapter`, `SqliteNameTokenWalletRepository`, and clap `CliController`.
-- src/application: [./src/application/README.md](./src/application/README.md) - `CreateWalletUsecase`, `ImportWalletUsecase`, `GetReceiveAddressUsecase`, `GetBalanceUsecase`, `SendBitcoinUsecase`, `MintTokenUsecase`, `ListTokensUsecase`, `PublishDnsUsecase`.
-- src/domain: [./src/domain/README.md](./src/domain/README.md) - `DnsNostrWallet` aggregate root, `NameTokenOutput` / `TokenOutputStatus` / `OwnedNameToken` / `ListedNameToken` / `TokenValidityStatus` / `ActiveTokenStatus`, `ZoneFile`, `KeyDerivationPolicy`, `BlockchainPort`, `NostrRelayPort`, and `NameTokenWalletRepository`.
+- src/application: [./src/application/README.md](./src/application/README.md) - `CreateWalletUsecase`, `ImportWalletUsecase`, `GetReceiveAddressUsecase`, `GetTokenAddressUsecase`, `GetBalanceUsecase`, `SendBitcoinUsecase`, `MintTokenUsecase`, `SendTokenUsecase`, `ListTokensUsecase`, `PublishDnsUsecase`.
+- src/domain: [./src/domain/README.md](./src/domain/README.md) - `DnsNostrWallet` aggregate root, `NameTokenAddress`, `NameTokenOutput` / `TokenOutputStatus` / `OwnedNameToken` / `ListedNameToken` / `TokenValidityStatus` / `ActiveTokenStatus`, `ZoneFile`, `KeyDerivationPolicy`, `BlockchainPort`, `NostrRelayPort`, and `NameTokenWalletRepository`.
 
 ## Global Invariants
 - Dependency direction: `adapters` → `application` → `domain`.

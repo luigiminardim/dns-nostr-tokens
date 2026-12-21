@@ -39,6 +39,11 @@ pub enum PublishDnsUsecaseError {
     TokenPendingConfirmation(Label),
     TokenSpent(Label),
     TokenEvicted(Label),
+    TokenPendingSpend {
+        label: Label,
+        outpoint: bitcoin::OutPoint,
+        spending_txid: bitcoin::Txid,
+    },
     TokenNotGlobalRoot {
         label: Label,
         root_outpoint: bitcoin::OutPoint,
@@ -92,9 +97,49 @@ impl PublishDnsUsecase {
         self.repository.save(&mut wallet)?;
 
         let global_root = self.name_token_service.get_name_token(label.as_bytes())?;
-        let event = wallet.sign_dns_zone_event(&label, &zone_file, global_root.as_ref())?;
+        let event = wallet
+            .sign_dns_zone_event(&label, &zone_file, global_root.as_ref())
+            .map_err(|error| Self::map_wallet_error(&label, error))?;
         let event_id = self.nostr_relay.publish_event(&event)?;
         Ok(event_id)
+    }
+
+    fn map_wallet_error(label: &Label, error: WalletError) -> PublishDnsUsecaseError {
+        match error {
+            WalletError::TokenNotFound(_) => PublishDnsUsecaseError::TokenNotFound(label.clone()),
+            WalletError::TokenMissingDnsNostrSection(lbl) => {
+                PublishDnsUsecaseError::TokenMissingDnsNostrSection(lbl)
+            }
+            WalletError::TokenPendingConfirmation(_) => {
+                PublishDnsUsecaseError::TokenPendingConfirmation(label.clone())
+            }
+            WalletError::TokenSpent(_) => PublishDnsUsecaseError::TokenSpent(label.clone()),
+            WalletError::TokenEvicted(_) => PublishDnsUsecaseError::TokenEvicted(label.clone()),
+            WalletError::TokenPendingSpend {
+                outpoint,
+                spending_txid,
+                ..
+            } => PublishDnsUsecaseError::TokenPendingSpend {
+                label: label.clone(),
+                outpoint,
+                spending_txid,
+            },
+            WalletError::TokenNotGlobalRoot {
+                label: lbl,
+                root_outpoint,
+            } => PublishDnsUsecaseError::TokenNotGlobalRoot {
+                label: lbl,
+                root_outpoint,
+            },
+            WalletError::TokenPubkeyMismatch {
+                label: lbl,
+                expected,
+            } => PublishDnsUsecaseError::TokenPubkeyMismatch {
+                label: lbl,
+                expected,
+            },
+            other => PublishDnsUsecaseError::Wallet(other.to_string()),
+        }
     }
 }
 
@@ -119,31 +164,6 @@ impl From<NameTokenServiceError> for PublishDnsUsecaseError {
 impl From<NostrRelayError> for PublishDnsUsecaseError {
     fn from(error: NostrRelayError) -> Self {
         Self::NostrRelay(error)
-    }
-}
-
-impl From<WalletError> for PublishDnsUsecaseError {
-    fn from(error: WalletError) -> Self {
-        match error {
-            WalletError::TokenNotFound(label) => Self::TokenNotFound(label),
-            WalletError::TokenMissingDnsNostrSection(label) => {
-                Self::TokenMissingDnsNostrSection(label)
-            }
-            WalletError::TokenPendingConfirmation(label) => Self::TokenPendingConfirmation(label),
-            WalletError::TokenSpent(label) => Self::TokenSpent(label),
-            WalletError::TokenEvicted(label) => Self::TokenEvicted(label),
-            WalletError::TokenNotGlobalRoot {
-                label,
-                root_outpoint,
-            } => Self::TokenNotGlobalRoot {
-                label,
-                root_outpoint,
-            },
-            WalletError::TokenPubkeyMismatch { label, expected } => {
-                Self::TokenPubkeyMismatch { label, expected }
-            }
-            other => Self::Wallet(other.to_string()),
-        }
     }
 }
 
@@ -180,6 +200,14 @@ impl fmt::Display for PublishDnsUsecaseError {
             Self::TokenEvicted(label) => write!(
                 formatter,
                 "mint transaction for label `{label}` was evicted from the mempool"
+            ),
+            Self::TokenPendingSpend {
+                label,
+                outpoint,
+                spending_txid,
+            } => write!(
+                formatter,
+                "token for label `{label}` (outpoint {outpoint}) has a pending unconfirmed spend ({spending_txid}); wait for confirmation or mempool eviction"
             ),
             Self::TokenNotGlobalRoot {
                 label,
@@ -589,14 +617,41 @@ text IN TXT \"hello\"
             PublishDnsUsecaseError::TokenSpent(alice.clone())
         );
 
-        // TokenPendingConfirmation & TokenEvicted via From<WalletError>
+        // TokenPendingConfirmation & TokenEvicted via map_wallet_error
+        let alice_name_label = name_token::Label::try_from(alice.as_bytes()).unwrap();
         assert_eq!(
-            PublishDnsUsecaseError::from(WalletError::TokenPendingConfirmation(alice.clone())),
+            PublishDnsUsecase::map_wallet_error(
+                &alice,
+                WalletError::TokenPendingConfirmation(alice_name_label.clone())
+            ),
             PublishDnsUsecaseError::TokenPendingConfirmation(alice.clone())
         );
         assert_eq!(
-            PublishDnsUsecaseError::from(WalletError::TokenEvicted(alice.clone())),
+            PublishDnsUsecase::map_wallet_error(
+                &alice,
+                WalletError::TokenEvicted(alice_name_label.clone())
+            ),
             PublishDnsUsecaseError::TokenEvicted(alice.clone())
+        );
+        let pending_outpoint = OutPoint {
+            txid: Txid::from_byte_array([0x55; 32]),
+            vout: 0,
+        };
+        let pending_spending_txid = Txid::from_byte_array([0x66; 32]);
+        assert_eq!(
+            PublishDnsUsecase::map_wallet_error(
+                &alice,
+                WalletError::TokenPendingSpend {
+                    label: alice_name_label,
+                    outpoint: pending_outpoint,
+                    spending_txid: pending_spending_txid,
+                }
+            ),
+            PublishDnsUsecaseError::TokenPendingSpend {
+                label: alice.clone(),
+                outpoint: pending_outpoint,
+                spending_txid: pending_spending_txid,
+            }
         );
 
         // Confirmed and pending name-only tokens return TokenMissingDnsNostrSection without calling NostrRelayPort,

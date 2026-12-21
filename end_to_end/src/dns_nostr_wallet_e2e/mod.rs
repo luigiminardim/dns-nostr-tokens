@@ -4,8 +4,10 @@ mod create_e2e;
 mod dns_publish_e2e;
 mod import_e2e;
 mod send_e2e;
+mod token_address_e2e;
 mod token_e2e;
 mod token_list_e2e;
+mod token_send_e2e;
 pub(crate) mod utils;
 
 use crate::utils::{
@@ -25,6 +27,8 @@ pub fn run_all(
     passed += balance_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += send_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += token_e2e::run_all(&wallet_cli, bitcoin_client)?;
+    passed += token_address_e2e::run_all(&wallet_cli, bitcoin_client)?;
+    passed += token_send_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += token_list_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += dns_publish_e2e::run_all(&wallet_cli, bitcoin_client)?;
     Ok(passed)

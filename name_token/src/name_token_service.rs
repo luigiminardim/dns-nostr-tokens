@@ -171,8 +171,13 @@ impl NameTokenService {
         let Ok(label) = Label::try_from(label_bytes) else {
             return Ok(None);
         };
-        let name_tokens_with_label = self.repository.get_name_tokens_by_label(&label)?;
+        let name_tokens_with_label = self.get_name_tokens(&label)?;
         Ok(NameToken::select_root_token(&label, &name_tokens_with_label).cloned())
+    }
+
+    /// Returns all indexed Name-Tokens (root, non-root, updated, revoked) for `label`.
+    pub fn get_name_tokens(&self, label: &Label) -> Result<Vec<NameToken>, NameTokenServiceError> {
+        Ok(self.repository.get_name_tokens_by_label(label)?)
     }
 
     pub fn tip(&self) -> Option<CheckPoint> {
@@ -803,6 +808,69 @@ mod test_name_token_service {
         assert_eq!(service.get_name_token(&oversized), Ok(None));
     }
 
+    #[test]
+    fn should_return_empty_vec_when_no_tokens_exist_for_label() {
+        let service = new_service();
+        let label = Label::try_from(b"missing".as_slice()).unwrap();
+        assert_eq!(service.get_name_tokens(&label), Ok(vec![]));
+    }
+
+    #[test]
+    fn should_return_all_competing_tokens_including_root_non_root_updated_and_revoked() {
+        let service = new_service();
+        let label = Label::try_from(b"label".as_slice()).unwrap();
+        let first_mint = transaction(vec![funding_outpoint(1)], vec![inscribed_output(b"label")]);
+        let second_mint = transaction(vec![funding_outpoint(2)], vec![inscribed_output(b"label")]);
+        let third_mint = transaction(vec![funding_outpoint(3)], vec![inscribed_output(b"label")]);
+        let b1 = block(
+            vec![first_mint.clone(), second_mint.clone(), third_mint.clone()],
+            1,
+        );
+        service
+            .apply_block_connected_to(
+                &b1,
+                1,
+                BlockId {
+                    height: 0,
+                    hash: BlockHash::from_byte_array([1; 32]),
+                },
+            )
+            .unwrap();
+
+        let update_second = transaction(
+            vec![OutPoint {
+                txid: second_mint.compute_txid(),
+                vout: 0,
+            }],
+            vec![inscribed_output(b"label")],
+        );
+        let revoke_third = transaction(
+            vec![OutPoint {
+                txid: third_mint.compute_txid(),
+                vout: 0,
+            }],
+            vec![plain_output()],
+        );
+        let b2 = block(vec![update_second.clone(), revoke_third], 2);
+        service
+            .apply_block_connected_to(&b2, 2, service.tip().unwrap().block_id())
+            .unwrap();
+
+        let tokens = service.get_name_tokens(&label).unwrap();
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens.iter().any(|t| {
+            t.first_position().txid() == first_mint.compute_txid() && !t.is_revoked()
+        }));
+        assert!(tokens.iter().any(|t| {
+            t.first_position().txid() == second_mint.compute_txid()
+                && t.last_position().txid() == update_second.compute_txid()
+                && !t.is_revoked()
+        }));
+        assert!(tokens.iter().any(|t| {
+            t.first_position().txid() == third_mint.compute_txid() && t.is_revoked()
+        }));
+    }
+
     struct FailingRepository;
 
     impl NameTokenRepository for FailingRepository {
@@ -854,6 +922,13 @@ mod test_name_token_service {
         let service = NameTokenService::new(Box::new(FailingRepository)).unwrap();
         assert_eq!(
             service.get_name_token(&label()),
+            Err(NameTokenServiceError::Repository(
+                NameTokenRepositoryError::Storage("label failed".to_string())
+            ))
+        );
+        let typed_label = Label::try_from(label().as_slice()).unwrap();
+        assert_eq!(
+            service.get_name_tokens(&typed_label),
             Err(NameTokenServiceError::Repository(
                 NameTokenRepositoryError::Storage("label failed".to_string())
             ))

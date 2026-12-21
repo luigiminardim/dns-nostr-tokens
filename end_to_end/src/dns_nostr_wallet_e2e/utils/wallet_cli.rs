@@ -87,6 +87,19 @@ impl<'a> WalletCli<'a> {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    pub fn token_address(&self, wallet_dir: &Path) -> Result<String, String> {
+        self.run_ok(wallet_dir, &["wallet", "token-address"], None)
+    }
+
+    pub fn token_send(
+        &self,
+        wallet_dir: &Path,
+        recipient: &str,
+        label: &str,
+    ) -> Result<String, String> {
+        self.run_ok(wallet_dir, &["wallet", "token-send", recipient, label], None)
+    }
+
     pub fn run_with_relay_override(
         &self,
         wallet_dir: &Path,
