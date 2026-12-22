@@ -65,14 +65,35 @@ impl DnsNostrToken {
     pub fn to_inscription(&self) -> Inscription {
         let label = name_token::Label::try_from(self.label.as_bytes())
             .expect("valid DNS label is at most 63 bytes");
-        let protocol = ScriptPush::try_from(Self::PROTOCOL)
-            .expect("dns-nostr protocol identifier is 9 bytes");
-        let pubkey = ScriptPush::try_from(self.nostr_pubkey.to_bytes().as_slice())
-            .expect("Nostr public key is 32 bytes");
         Inscription {
             label,
-            sections: vec![InscriptionSection::new(protocol, vec![pubkey])],
+            sections: vec![self.dns_nostr_section()],
         }
+    }
+
+    pub fn apply_to_inscription(&self, base: &Inscription) -> Inscription {
+        let label = name_token::Label::try_from(self.label.as_bytes())
+            .expect("valid DNS label is at most 63 bytes");
+        let canonical_section = self.dns_nostr_section();
+        let mut sections = Vec::with_capacity(base.sections.len().max(1));
+        let mut replaced = false;
+
+        for section in &base.sections {
+            if section.protocol == Self::PROTOCOL {
+                if !replaced {
+                    sections.push(canonical_section.clone());
+                    replaced = true;
+                }
+            } else {
+                sections.push(section.clone());
+            }
+        }
+
+        if !replaced {
+            sections.push(canonical_section);
+        }
+
+        Inscription { label, sections }
     }
 
     pub fn to_script_pubkey(
@@ -88,6 +109,14 @@ impl DnsNostrToken {
         tx: &Transaction,
     ) -> Result<(), MintTransactionError> {
         NameToken::verify_mint_transaction(&self.to_inscription(), spent_prevouts, tx)
+    }
+
+    fn dns_nostr_section(&self) -> InscriptionSection {
+        let protocol = ScriptPush::try_from(Self::PROTOCOL)
+            .expect("dns-nostr protocol identifier is 9 bytes");
+        let pubkey = ScriptPush::try_from(self.nostr_pubkey.to_bytes().as_slice())
+            .expect("Nostr public key is 32 bytes");
+        InscriptionSection::new(protocol, vec![pubkey])
     }
 
     fn parse_label(bytes: &[u8]) -> Result<Label, DnsNostrTokenFromNameTokenError> {
@@ -327,5 +356,119 @@ mod test_dns_nostr_token {
         let (_, forged_script) = DnsNostrToken::try_from_txout_with_locking_script(&forged_txout)
             .expect("inscription before OP_RETURN still parses");
         assert_ne!(forged_script.as_bytes(), p2pkh.as_bytes());
+    }
+
+    fn section(protocol: &[u8], args: &[&[u8]]) -> InscriptionSection {
+        InscriptionSection::new(
+            ScriptPush::try_from(protocol).unwrap(),
+            args.iter()
+                .map(|arg| ScriptPush::try_from(*arg).unwrap())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_apply_to_inscription_appends_when_empty() {
+        let label = Label::new("alice").unwrap();
+        let pubkey = nostr_sdk::Keys::generate().public_key();
+        let token = DnsNostrToken::new(label, pubkey);
+        let base = Inscription {
+            label: name_token::Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![],
+        };
+
+        let updated = token.apply_to_inscription(&base);
+        assert_eq!(updated, token.to_inscription());
+    }
+
+    #[test]
+    fn test_apply_to_inscription_preserves_other_sections_and_appends() {
+        let label = Label::new("alice").unwrap();
+        let pubkey = nostr_sdk::Keys::generate().public_key();
+        let token = DnsNostrToken::new(label, pubkey);
+        let first = section(b"other-a", &[b"1"]);
+        let second = section(b"other-b", &[b"2", b"3"]);
+        let base = Inscription {
+            label: name_token::Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![first.clone(), second.clone()],
+        };
+
+        let updated = token.apply_to_inscription(&base);
+        assert_eq!(
+            updated.sections,
+            vec![first, second, token.dns_nostr_section()]
+        );
+    }
+
+    #[test]
+    fn test_apply_to_inscription_replaces_existing_in_place() {
+        let label = Label::new("alice").unwrap();
+        let old_pubkey = nostr_sdk::Keys::generate().public_key();
+        let new_pubkey = nostr_sdk::Keys::generate().public_key();
+        let token = DnsNostrToken::new(label, new_pubkey);
+        let before = section(b"before", &[b"a"]);
+        let existing = section(b"dns-nostr", &[old_pubkey.to_bytes().as_slice()]);
+        let after = section(b"after", &[b"b"]);
+        let base = Inscription {
+            label: name_token::Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![before.clone(), existing, after.clone()],
+        };
+
+        let updated = token.apply_to_inscription(&base);
+        assert_eq!(
+            updated.sections,
+            vec![before, token.dns_nostr_section(), after]
+        );
+    }
+
+    #[test]
+    fn test_apply_to_inscription_replaces_malformed_dns_nostr_section() {
+        let label = Label::new("alice").unwrap();
+        let new_pubkey = nostr_sdk::Keys::generate().public_key();
+        let token = DnsNostrToken::new(label, new_pubkey);
+        let other = section(b"other", &[b"x"]);
+
+        for malformed in [
+            section(b"dns-nostr", &[]),
+            section(b"dns-nostr", &[b"too-short"]),
+        ] {
+            let base = Inscription {
+                label: name_token::Label::try_from(b"alice".as_slice()).unwrap(),
+                sections: vec![malformed, other.clone()],
+            };
+            let updated = token.apply_to_inscription(&base);
+            assert_eq!(
+                updated.sections,
+                vec![token.dns_nostr_section(), other.clone()]
+            );
+            assert_eq!(DnsNostrToken::try_from_inscription(&updated), Ok(token.clone()));
+        }
+    }
+
+    #[test]
+    fn test_apply_to_inscription_replaces_first_and_drops_duplicate_dns_nostr_sections() {
+        let label = Label::new("alice").unwrap();
+        let old_pubkey_1 = nostr_sdk::Keys::generate().public_key();
+        let old_pubkey_2 = nostr_sdk::Keys::generate().public_key();
+        let new_pubkey = nostr_sdk::Keys::generate().public_key();
+        let token = DnsNostrToken::new(label, new_pubkey);
+        let other_a = section(b"other-a", &[b"1"]);
+        let other_b = section(b"other-b", &[b"2"]);
+        let base = Inscription {
+            label: name_token::Label::try_from(b"alice".as_slice()).unwrap(),
+            sections: vec![
+                other_a.clone(),
+                section(b"dns-nostr", &[old_pubkey_1.to_bytes().as_slice()]),
+                other_b.clone(),
+                section(b"dns-nostr", &[old_pubkey_2.to_bytes().as_slice()]),
+                section(b"dns-nostr", &[]),
+            ],
+        };
+
+        let updated = token.apply_to_inscription(&base);
+        assert_eq!(
+            updated.sections,
+            vec![other_a, token.dns_nostr_section(), other_b]
+        );
     }
 }

@@ -15,6 +15,7 @@ DNS-Nostr domain layer built on the generic `name_token` crate. It validates DNS
   - `DnsNostrToken::try_from_inscription(&Inscription) -> Result<Self, DnsNostrTokenFromNameTokenError>`.
   - `DnsNostrToken::try_from_txout(&TxOut) -> Option<Self>` and `try_from_txout_with_locking_script(&TxOut) -> Option<(Self, &Script)>`.
   - `DnsNostrToken::to_inscription(&self) -> Inscription` and `impl From<&DnsNostrToken> for Inscription`.
+  - `DnsNostrToken::apply_to_inscription(&self, base: &Inscription) -> Inscription`.
   - `DnsNostrToken::to_script_pubkey(&self, locking_script: &Script) -> Result<ScriptBuf, InscriptionScriptError>`.
   - `DnsNostrToken::verify_mint_transaction(&self, spent_prevouts: &[TxOut], tx: &Transaction) -> Result<(), MintTransactionError>`.
   - `impl TryFrom<name_token::NameToken> for DnsNostrToken`.
@@ -28,6 +29,7 @@ DNS-Nostr domain layer built on the generic `name_token` crate. It validates DNS
 - The `Label` field is private, so a `Label` can only be obtained through `Label::new`.
 - `DnsNostrToken::try_from` and `try_from_inscription` validate the label first (UTF-8 then `Label::new`), then require a `dns-nostr` protocol section (`MissingProtocolArgs` otherwise) whose first argument parses with `PublicKey::from_slice` (`InvalidPublicKey` if absent or unparsable).
 - `DnsNostrToken::to_inscription` is infallible because valid DNS labels (`<= 63` bytes), `"dns-nostr"` (`9` bytes), and 32-byte Nostr public keys are all well within `ScriptPush`'s 520-byte limit.
+- `DnsNostrToken::apply_to_inscription` preserves all non-`dns-nostr` sections in original relative order, replaces the first `dns-nostr` section in place while dropping any duplicates, or appends one canonical `dns-nostr` section if none existed.
 - `to_script_pubkey` and `verify_mint_transaction` delegate script consensus limits and Same-Index Chain mint layout checks to `name_token`.
 - `DnsNostrService::get_token` returns `None` both when no Name-Token exists for the label and when conversion to `DnsNostrToken` fails (the conversion error is discarded). Token validity/uniqueness rules are delegated to `name_token`.
 

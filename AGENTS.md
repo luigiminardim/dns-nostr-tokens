@@ -9,7 +9,7 @@
 > receive addresses (`wallet token-address`), Name-Token transfers
 > (`wallet token-send <recipient> <label>`), listing owned
 > Name-Tokens (`wallet token-list`), and publishing DNS zone files to Nostr
-> (`wallet dns-publish <label> --zone-file <path>`); token update/revoke
+> (`wallet dns-publish <label> --zone-file <path>`, auto-updating missing/malformed/mismatched `dns-nostr` sections while preserving other sections and emitting compact JSON); standalone token update/revoke
 > commands are not built yet. All guidance below applies to **what is built today**.
 
 > **Agent orchestration rules** (workflow, core principles, behavioral guardrails)
@@ -63,8 +63,8 @@ Dependencies point inward; `main.rs` in each binary crate is the composition
 root. The wallet supports Standard UTXO (BIP 84) sync, historical Token UTXO
 discovery and spend/reorg tracking, balance, send, DNS-Nostr Token minting
 (`wallet token-mint <label>`), owned Name-Token listing (`wallet token-list`),
-and DNS zone publishing to Nostr (`wallet dns-publish <label> --zone-file <path>`);
-do not add token update/transfer/revoke commands unless explicitly asked.
+and DNS zone publishing to Nostr (`wallet dns-publish <label> --zone-file <path>`, auto-updating `dns-nostr` when needed while preserving other protocol sections);
+do not add standalone token update/revoke commands unless explicitly asked.
 
 ### Subdirectories & Contracts
 

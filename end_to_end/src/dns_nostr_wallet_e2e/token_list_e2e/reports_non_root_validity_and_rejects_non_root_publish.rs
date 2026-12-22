@@ -28,28 +28,44 @@ pub fn run(
     bitcoin_client.fund_address(&addr_b, Amount::from_btc(0.1).unwrap())?;
 
     let label = unique_label("non-root").to_string();
-    // Wallet A mints first and confirms in block N -> global root.
-    let root_txid = wallet_cli.run_ok(wallet_a.path(), &["wallet", "token-mint", &label], None)?;
-    let root_txid = root_txid.trim();
-
-    // Wallet B mints in the mempool before Wallet A confirms -> races, loses First-is-Root.
-    let _dup_txid = wallet_cli.run_ok(wallet_b.path(), &["wallet", "token-mint", &label], None)?;
+    // Both wallets mint in the same mempool before confirmation; one wins First-is-Root and the other is non_root.
+    let txid_a = wallet_cli
+        .run_ok(wallet_a.path(), &["wallet", "token-mint", &label], None)?
+        .trim()
+        .to_string();
+    let txid_b = wallet_cli
+        .run_ok(wallet_b.path(), &["wallet", "token-mint", &label], None)?
+        .trim()
+        .to_string();
     bitcoin_client.mine_one_block()?;
 
-    // Wallet B's token-list must report "validity": "non_root"
-    let list_json = wallet_cli.run_ok(wallet_b.path(), &["wallet", "token-list"], None)?;
+    let list_a_raw = wallet_cli.run_ok(wallet_a.path(), &["wallet", "token-list"], None)?;
+    let items_a: Vec<Value> = serde_json::from_str(&list_a_raw)
+        .map_err(|e| format!("failed to parse wallet A token-list JSON: {e}"))?;
+    let entry_a = items_a
+        .iter()
+        .find(|item| item.get("label").and_then(Value::as_str) == Some(label.as_str()))
+        .ok_or_else(|| format!("expected `{label}` in wallet A token-list: {list_a_raw}"))?;
+    let (root_txid, loser_dir) = if entry_a.get("validity").and_then(Value::as_str) == Some("valid") {
+        (txid_a.as_str(), wallet_b.path())
+    } else {
+        (txid_b.as_str(), wallet_a.path())
+    };
+
+    // Loser wallet's token-list must report "validity": "non_root"
+    let list_json = wallet_cli.run_ok(loser_dir, &["wallet", "token-list"], None)?;
     let items: Vec<Value> = serde_json::from_str(&list_json)
         .map_err(|e| format!("failed to parse token-list JSON: {e}"))?;
     let entry = items
         .iter()
         .find(|item| item.get("label").and_then(Value::as_str) == Some(label.as_str()))
-        .ok_or_else(|| format!("expected `{label}` in wallet B token-list: {list_json}"))?;
+        .ok_or_else(|| format!("expected `{label}` in loser wallet token-list: {list_json}"))?;
     if entry.get("validity").and_then(Value::as_str) != Some("non_root") {
         return Err(format!("expected validity `non_root`, got: {entry}"));
     }
 
-    // Wallet B's dns-publish must fail citing Wallet A's root outpoint
-    let zone_path = wallet_b.path().join("valid.zone");
+    // Loser wallet's dns-publish must fail citing winner's root outpoint
+    let zone_path = loser_dir.join("valid.zone");
     fs::write(
         &zone_path,
         "@ IN SOA . admin.example.com. 1 3600 600 86400 300\ntext IN TXT \"hi\"\n",
@@ -57,7 +73,7 @@ pub fn run(
     .map_err(|e| format!("failed to write zone file: {e}"))?;
 
     let pub_out = wallet_cli.run(
-        wallet_b.path(),
+        loser_dir,
         None,
         &[
             "wallet",

@@ -136,7 +136,6 @@ pub fn run(
         ));
     }
 
-    // All 3 are at derivation_index 0, so ordering is by (txid.to_string(), vout).
     let mut expected_pairs = [
         (seed_txid.to_string(), 0u32, Some(seed_label.as_str())),
         (
@@ -193,16 +192,15 @@ pub fn run(
         return Err(format!("unexpected duplicate mint stderr: {dup_err}"));
     }
 
-    // 3. wallet dns-publish <nameonly_label> fails with missing dns-nostr section error
+    // 3. wallet dns-publish <nameonly_label> auto-updates the confirmed name-only root and binds nostr_pubkey.
     let zone_path = dir.path().join("valid.zone");
     fs::write(
         &zone_path,
         "@ IN SOA . admin.example.com. 1 3600 600 86400 300\ntext IN TXT \"hi\"\n",
     )
     .map_err(|error| format!("failed to write zone file: {error}"))?;
-    let pub_out = wallet_cli.run(
+    let pub_out = wallet_cli.run_ok(
         dir.path(),
-        None,
         &[
             "wallet",
             "dns-publish",
@@ -212,12 +210,29 @@ pub fn run(
         ],
         None,
     )?;
-    if pub_out.status.success() {
-        return Err("expected dns-publish to fail for name-only token".to_string());
+    let pub_json: Value =
+        serde_json::from_str(&pub_out).map_err(|error| format!("invalid json `{pub_out}`: {error}"))?;
+    let update_txid = pub_json["bitcoin_txid"]
+        .as_str()
+        .ok_or_else(|| format!("expected non-null bitcoin_txid in `{pub_out}`"))?;
+    if update_txid.len() != 64 {
+        return Err(format!("expected 64-char bitcoin_txid, got `{update_txid}`"));
     }
-    let pub_err = String::from_utf8_lossy(&pub_out.stderr);
-    if !pub_err.contains("does not contain a valid `dns-nostr` section") {
-        return Err(format!("unexpected dns-publish stderr: {pub_err}"));
+
+    bitcoin_client.mine_one_block()?;
+    let updated_raw = wallet_cli.run_ok(dir.path(), &["wallet", "token-list"], None)?;
+    let updated_items: Value =
+        serde_json::from_str(&updated_raw).map_err(|error| format!("invalid json: {error}"))?;
+    let updated_entry = updated_items
+        .as_array()
+        .ok_or_else(|| format!("expected array: {updated_raw}"))?
+        .iter()
+        .find(|item| item["label"] == nameonly_label.as_str())
+        .ok_or_else(|| format!("name-only token missing after auto-update: {updated_raw}"))?;
+    if updated_entry["nostr_pubkey"].is_null() {
+        return Err(format!(
+            "expected nostr_pubkey to be bound after auto-update: {updated_entry}"
+        ));
     }
 
     Ok(())

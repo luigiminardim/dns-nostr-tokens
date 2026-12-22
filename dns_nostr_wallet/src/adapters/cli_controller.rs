@@ -68,8 +68,8 @@ pub enum WalletCommand {
     /// (`name-token:<p2pkh-address>`) without incrementing the derivation index
     TokenAddress,
     /// Transfer a confirmed wallet-owned Name-Token to a `name-token:<p2pkh-address>` recipient.
-    /// WARNING: transferring strips all protocol sections (including the `dns-nostr` binding),
-    /// even on self-transfers, until `token-update` is implemented.
+    /// Transferring strips all protocol sections (including the `dns-nostr` binding), even on
+    /// self-transfers; recipients can rebind their `dns-nostr` section via `wallet dns-publish`.
     TokenSend {
         /// Recipient Name-Token address (`name-token:<p2pkh-address>`)
         recipient: String,
@@ -79,9 +79,14 @@ pub enum WalletCommand {
     /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON,
     /// including each token's global First-is-Root `validity` (`"valid"`, `"non_root"`, or `"pending"`).
     TokenList,
-    /// Publish an RFC 1035 DNS zone file to Nostr for the confirmed global valid root DNS-Nostr Token.
-    /// Requires at least 1 Bitcoin confirmation and global First-is-Root ownership. Nostr kind 1 events have 1-second
-    /// `created_at` resolution, so two publishes within the same second may not replace each other.
+    /// Publish an RFC 1035 DNS zone file to Nostr for the confirmed global valid root Name-Token.
+    /// Automatically builds, signs, and broadcasts a fee-paying Bitcoin self-update transaction
+    /// when the token's first `dns-nostr` section is missing, malformed, or bound to a different
+    /// Nostr public key, preserving all non-`dns-nostr` inscription sections. Outputs compact
+    /// single-line JSON `{"nostr_event_id":"<64-hex>","bitcoin_txid":"<64-hex>"|null}`.
+    /// When a self-update is broadcast, `dns_nostr_server` serves the updated binding after
+    /// 1 Bitcoin confirmation. Nostr kind 1 events have 1-second `created_at` resolution, so two
+    /// publishes within the same second may not replace each other.
     DnsPublish {
         /// DNS label to publish records for (RFC-1034 lowercase ASCII)
         label: String,
@@ -247,8 +252,13 @@ impl CliController {
         }
         let raw_zone = String::from_utf8(bytes)
             .map_err(|_| CliControllerError::InvalidZoneFileUtf8 { path })?;
-        let event_id = self.usecases.publish_dns.execute(label, &raw_zone)?;
-        Ok(event_id.to_hex())
+        let result = self.usecases.publish_dns.execute(label, &raw_zone)?;
+        let output = DnsPublishOutputDto {
+            nostr_event_id: result.nostr_event_id.to_hex(),
+            bitcoin_txid: result.bitcoin_txid.map(|txid| txid.to_string()),
+        };
+        serde_json::to_string(&output)
+            .map_err(|error| CliControllerError::Serialization(error.to_string()))
     }
 
     fn read_all(stdin: &mut dyn Read) -> Result<String, CliControllerError> {
@@ -355,6 +365,12 @@ impl fmt::Display for CliControllerError {
 }
 
 impl std::error::Error for CliControllerError {}
+
+#[derive(Serialize)]
+struct DnsPublishOutputDto {
+    nostr_event_id: String,
+    bitcoin_txid: Option<String>,
+}
 
 #[derive(Serialize)]
 struct TokenListEntryDto {
@@ -974,7 +990,7 @@ mod test_cli_controller {
     }
 
     #[test]
-    fn dns_publish_prints_bare_64_char_lowercase_hex_event_id() {
+    fn dns_publish_prints_compact_json_for_fast_path_and_auto_update() {
         let repository = in_memory_repository();
         let blockchain = Arc::new(FakeBlockchain::new());
         let relay = Arc::new(FakeNostrRelay::new());
@@ -992,7 +1008,7 @@ mod test_cli_controller {
         )
         .unwrap();
 
-        // Fund, mint, and confirm alice in block 2.
+        // Fund, mint, and confirm alice in block 2 (fast path).
         blockchain.set_sync_hook(|wallet, _| {
             let addr = wallet.reveal_next_bitcoin_address().address;
             let genesis = wallet.latest_checkpoint().block_id();
@@ -1070,7 +1086,7 @@ mod test_cli_controller {
         )
         .unwrap();
 
-        let output = run(
+        let fast_output = run(
             &ctrl,
             wallet_command(WalletCommand::DnsPublish {
                 label: "alice".into(),
@@ -1079,12 +1095,102 @@ mod test_cli_controller {
             "",
         )
         .unwrap();
+        assert!(!fast_output.contains('\n'));
+        let fast_json: serde_json::Value = serde_json::from_str(&fast_output).unwrap();
+        let event_id = fast_json["nostr_event_id"].as_str().unwrap();
+        assert_eq!(event_id.len(), 64);
+        assert!(event_id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(fast_json["bitcoin_txid"], serde_json::Value::Null);
+        assert_eq!(relay.published_events().len(), 1);
+        assert_eq!(relay.published_events()[0].id.to_hex(), event_id);
+
+        // Add a confirmed name-only token for `bob` to exercise auto-update JSON output.
+        let bob_ins = name_token::inscription::Inscription {
+            label: name_token::label::Label::try_new(b"bob".to_vec()).unwrap(),
+            sections: vec![],
+        };
+        let mnemonic = bip39::Mnemonic::parse(MNEMONIC).unwrap();
+        let master =
+            bitcoin::bip32::Xpriv::new_master(Network::Regtest, &mnemonic.to_seed("")).unwrap();
+        let bob_key =
+            crate::domain::key_derivation_policy::KeyDerivationPolicy::name_token_utxo_key(
+                &master, 1,
+            )
+            .unwrap();
+        let bob_p2pkh = ScriptBuf::new_p2pkh(
+            &bitcoin::CompressedPublicKey(
+                bob_key.private_key.public_key(&bitcoin::secp256k1::Secp256k1::new()),
+            )
+            .pubkey_hash(),
+        );
+        let bob_script = bob_ins.to_script_pubkey(&bob_p2pkh).unwrap();
+        let bob_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0xAA; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: bob_script.minimal_non_dust(),
+                script_pubkey: bob_script,
+            }],
+        };
+        blockchain.set_sync_hook(move |wallet, name_token_service| {
+            let tip = wallet.latest_checkpoint().block_id();
+            let block3 = Block {
+                header: Header {
+                    version: BlockVersion::TWO,
+                    prev_blockhash: tip.hash,
+                    merkle_root: TxMerkleNode::all_zeros(),
+                    time: 1_700_000_003,
+                    bits: CompactTarget::from_consensus(0x207f_ffff),
+                    nonce: 3,
+                },
+                txdata: vec![bob_tx.clone()],
+            };
+            wallet
+                .apply_block_connected_to(&block3, 3, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))?;
+            name_token_service
+                .apply_block_connected_to(&block3, 3, tip)
+                .map_err(|error| BlockchainError::ChainUpdate(error.to_string()))
+        });
+
+        let update_output = run(
+            &ctrl,
+            wallet_command(WalletCommand::DnsPublish {
+                label: "bob".into(),
+                zone_file: zone_path.clone(),
+            }),
+            "",
+        )
+        .unwrap();
         let _ = std::fs::remove_file(&zone_path);
 
-        assert_eq!(output.len(), 64);
-        assert!(output.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
-        assert_eq!(relay.published_events().len(), 1);
-        assert_eq!(relay.published_events()[0].id.to_hex(), output);
+        assert!(!update_output.contains('\n'));
+        let update_json: serde_json::Value = serde_json::from_str(&update_output).unwrap();
+        let update_event_id = update_json["nostr_event_id"].as_str().unwrap();
+        let update_txid = update_json["bitcoin_txid"].as_str().unwrap();
+        assert_eq!(update_event_id.len(), 64);
+        assert!(update_event_id
+            .chars()
+            .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(update_txid.len(), 64);
+        assert!(update_txid
+            .chars()
+            .all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(relay.published_events().len(), 2);
+        assert_eq!(relay.published_events()[1].id.to_hex(), update_event_id);
+        assert_eq!(
+            blockchain.broadcasted_txs()[1].compute_txid().to_string(),
+            update_txid
+        );
     }
 
     #[test]

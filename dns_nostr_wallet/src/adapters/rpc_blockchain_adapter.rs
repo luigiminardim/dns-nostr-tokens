@@ -6,7 +6,7 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{
     jsonrpc, Auth, Client, RpcApi,
 };
 use bdk_bitcoind_rpc::Emitter;
-use bdk_wallet::chain::local_chain::LocalChain;
+use bdk_wallet::chain::{local_chain::LocalChain, BlockId};
 use bitcoin::{Amount, BlockHash, FeeRate, Transaction, Txid};
 use name_token::NameTokenService;
 use std::fmt;
@@ -51,6 +51,23 @@ impl RpcBlockchainAdapter {
     fn check_genesis(expected: BlockHash, actual: BlockHash) -> Result<(), BlockchainError> {
         if actual != expected {
             return Err(BlockchainError::GenesisMismatch { expected, actual });
+        }
+        Ok(())
+    }
+
+    fn check_tips_aligned(
+        wallet_genesis: BlockHash,
+        wallet_tip: BlockId,
+        token_tip: Option<BlockId>,
+    ) -> Result<(), BlockchainError> {
+        let aligned = match token_tip {
+            Some(tip) => tip == wallet_tip,
+            None => wallet_tip.height == 0 && wallet_tip.hash == wallet_genesis,
+        };
+        if !aligned {
+            return Err(BlockchainError::ChainUpdate(format!(
+                "wallet tip ({wallet_tip:?}) diverged from global Name-Token index tip ({token_tip:?}) during sync"
+            )));
         }
         Ok(())
     }
@@ -192,11 +209,7 @@ impl BlockchainPort for RpcBlockchainAdapter {
 
         let wallet_tip = wallet.latest_checkpoint().block_id();
         let token_tip = name_token_service.tip().map(|cp| cp.block_id());
-        if Some(wallet_tip) != token_tip {
-            return Err(BlockchainError::ChainUpdate(format!(
-                "wallet tip ({wallet_tip:?}) diverged from global Name-Token index tip ({token_tip:?}) during sync"
-            )));
-        }
+        Self::check_tips_aligned(wallet_genesis, wallet_tip, token_tip)?;
 
         Ok(())
     }
@@ -370,5 +383,47 @@ mod test_rpc_blockchain_adapter {
         ));
         let formatted_io = RpcBlockchainAdapter::format_broadcast_error(&transport);
         assert!(!formatted_io.contains("-acceptnonstdtxn=1"), "{formatted_io}");
+    }
+
+    #[test]
+    fn check_tips_aligned_allows_genesis_with_empty_token_index_and_rejects_divergence() {
+        let genesis = BlockHash::from_byte_array([0xaa; 32]);
+        let other = BlockHash::from_byte_array([0xbb; 32]);
+        let genesis_tip = BlockId {
+            height: 0,
+            hash: genesis,
+        };
+        let height_one_tip = BlockId {
+            height: 1,
+            hash: other,
+        };
+
+        assert_eq!(
+            RpcBlockchainAdapter::check_tips_aligned(genesis, genesis_tip, None),
+            Ok(())
+        );
+        assert_eq!(
+            RpcBlockchainAdapter::check_tips_aligned(genesis, height_one_tip, Some(height_one_tip)),
+            Ok(())
+        );
+        assert!(matches!(
+            RpcBlockchainAdapter::check_tips_aligned(genesis, height_one_tip, None),
+            Err(BlockchainError::ChainUpdate(_))
+        ));
+        assert!(matches!(
+            RpcBlockchainAdapter::check_tips_aligned(
+                genesis,
+                BlockId {
+                    height: 0,
+                    hash: other
+                },
+                None
+            ),
+            Err(BlockchainError::ChainUpdate(_))
+        ));
+        assert!(matches!(
+            RpcBlockchainAdapter::check_tips_aligned(genesis, height_one_tip, Some(genesis_tip)),
+            Err(BlockchainError::ChainUpdate(_))
+        ));
     }
 }

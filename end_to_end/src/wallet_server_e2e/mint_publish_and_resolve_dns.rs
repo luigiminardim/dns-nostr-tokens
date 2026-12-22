@@ -31,11 +31,12 @@ pub async fn run(
         .join("data/zone-files/example.zone");
     let zone_str = example_zone.to_string_lossy().to_string();
 
-    let event_id = wallet_cli.run_ok(
+    let publish_out = wallet_cli.run_ok(
         dir.path(),
         &["wallet", "dns-publish", label.as_str(), "--zone-file", &zone_str],
         None,
     )?;
+    let event_id = assert_dns_publish_json(&publish_out, false)?;
     assert_bare_64_lowercase_hex(&event_id)?;
 
     let fqdn = format!("text.{label}.{}", config.zone_origin);
@@ -51,6 +52,27 @@ pub async fn run(
         .map_err(|last| format!("DNS query for `{fqdn}` did not resolve expected TXT: {last:?}"))?;
 
     Ok(())
+}
+
+fn assert_dns_publish_json(output: &str, expect_txid: bool) -> Result<String, String> {
+    if output.contains('\n') || output.contains('\r') {
+        return Err(format!("expected compact single-line JSON, got `{output}`"));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(output).map_err(|e| format!("invalid JSON `{output}`: {e}"))?;
+    let event_id = parsed["nostr_event_id"]
+        .as_str()
+        .ok_or_else(|| format!("missing nostr_event_id in `{output}`"))?
+        .to_string();
+    if expect_txid {
+        let txid = parsed["bitcoin_txid"]
+            .as_str()
+            .ok_or_else(|| format!("expected non-null bitcoin_txid in `{output}`"))?;
+        assert_bare_64_lowercase_hex(txid)?;
+    } else if !parsed["bitcoin_txid"].is_null() {
+        return Err(format!("expected null bitcoin_txid in `{output}`"));
+    }
+    Ok(event_id)
 }
 
 fn assert_bare_64_lowercase_hex(value: &str) -> Result<(), String> {

@@ -45,7 +45,7 @@ pub async fn run(
     let zone_v1_path = dir1.path().join("v1.zone");
     fs::write(&zone_v1_path, ZONE_V1)
         .map_err(|error| format!("failed to write v1.zone: {error}"))?;
-    let event_v1 = wallet_cli.run_ok(
+    let publish_v1 = wallet_cli.run_ok(
         dir1.path(),
         &[
             "wallet",
@@ -56,6 +56,7 @@ pub async fn run(
         ],
         None,
     )?;
+    let event_v1 = assert_dns_publish_fast_path_json(&publish_v1)?;
     assert_bare_64_lowercase_hex(&event_v1)?;
 
     // Import the same seed into a brand-new empty wallet directory.
@@ -68,7 +69,7 @@ pub async fn run(
     let zone_v2_path = dir2.path().join("v2.zone");
     fs::write(&zone_v2_path, ZONE_V2)
         .map_err(|error| format!("failed to write v2.zone: {error}"))?;
-    let event_v2 = wallet_cli.run_ok(
+    let publish_v2 = wallet_cli.run_ok(
         dir2.path(),
         &[
             "wallet",
@@ -79,6 +80,7 @@ pub async fn run(
         ],
         None,
     )?;
+    let event_v2 = assert_dns_publish_fast_path_json(&publish_v2)?;
     assert_bare_64_lowercase_hex(&event_v2)?;
     if event_v2 == event_v1 {
         return Err(format!("expected distinct event IDs, both were `{event_v1}`"));
@@ -112,6 +114,21 @@ async fn wait_for_next_unix_second() {
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+fn assert_dns_publish_fast_path_json(output: &str) -> Result<String, String> {
+    if output.contains('\n') || output.contains('\r') {
+        return Err(format!("expected compact single-line JSON, got `{output}`"));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(output).map_err(|e| format!("invalid JSON `{output}`: {e}"))?;
+    if !parsed["bitcoin_txid"].is_null() {
+        return Err(format!("expected null bitcoin_txid in `{output}`"));
+    }
+    parsed["nostr_event_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("missing nostr_event_id in `{output}`"))
 }
 
 fn assert_bare_64_lowercase_hex(value: &str) -> Result<(), String> {

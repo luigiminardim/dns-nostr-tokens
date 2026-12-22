@@ -49,6 +49,35 @@ impl KeyDerivationPolicy {
         Bip84(*master_key, KeychainKind::Internal)
     }
 
+    /// Derives the BIP 84 child `Xpriv` at `m/84'/coin'/0'/{0,1}/index`.
+    pub fn bitcoin_key(
+        master_key: &Xpriv,
+        keychain: KeychainKind,
+        index: u32,
+    ) -> Result<Xpriv, KeyDerivationError> {
+        const BIP84_PURPOSE: u32 = 84;
+        const FIRST_ACCOUNT: u32 = 0;
+        let coin_type = match master_key.network {
+            NetworkKind::Main => 0,
+            NetworkKind::Test => 1,
+        };
+        let keychain_index = match keychain {
+            KeychainKind::External => 0,
+            KeychainKind::Internal => 1,
+        };
+        let child_index = ChildNumber::from_normal_idx(index)
+            .map_err(|_| KeyDerivationError::InvalidChildIndex(index))?;
+        let path = DerivationPath::from(vec![
+            ChildNumber::from_hardened_idx(BIP84_PURPOSE).unwrap(),
+            ChildNumber::from_hardened_idx(coin_type).unwrap(),
+            ChildNumber::from_hardened_idx(FIRST_ACCOUNT).unwrap(),
+            ChildNumber::from_normal_idx(keychain_index).unwrap(),
+            child_index,
+        ]);
+        let secp = Secp256k1::new();
+        Ok(master_key.derive_priv(&secp, &path)?)
+    }
+
     /// Derives the 4-level parent `Xpriv` for Name-Token UTXOs at `m/44'/coin'/0'/0x6E616D65`.
     pub fn name_token_utxo_chain_key(master_key: &Xpriv) -> Result<Xpriv, KeyDerivationError> {
         let coin_type = match master_key.network {
@@ -231,5 +260,54 @@ mod test_key_derivation_policy {
                 assert_eq!(child, expected);
             }
         }
+    }
+
+    #[test]
+    fn bitcoin_key_matches_bdk_bip84_descriptor_addresses() {
+        let secp = Secp256k1::new();
+        for (network, expected_ext, expected_int) in [
+            (Network::Bitcoin, MAINNET_EXTERNAL_0, MAINNET_INTERNAL_0),
+            (Network::Regtest, REGTEST_EXTERNAL_0, ""),
+        ] {
+            let master = master_key(network);
+            let wallet = bdk_wallet::Wallet::create(
+                KeyDerivationPolicy::bitcoin_external_descriptor(&master),
+                KeyDerivationPolicy::bitcoin_internal_descriptor(&master),
+            )
+            .network(network)
+            .create_wallet_no_persist()
+            .unwrap();
+
+            for keychain in [KeychainKind::External, KeychainKind::Internal] {
+                for index in [0u32, 1, 5] {
+                    let bdk_addr = wallet.peek_address(keychain, index).address;
+                    let derived =
+                        KeyDerivationPolicy::bitcoin_key(&master, keychain, index).unwrap();
+                    let pubkey = CompressedPublicKey(derived.private_key.public_key(&secp));
+                    let derived_addr = Address::p2wpkh(&pubkey, network);
+                    assert_eq!(derived_addr, bdk_addr);
+                }
+            }
+
+            let ext0 = KeyDerivationPolicy::bitcoin_key(&master, KeychainKind::External, 0)
+                .unwrap();
+            let ext0_pubkey = CompressedPublicKey(ext0.private_key.public_key(&secp));
+            assert_eq!(Address::p2wpkh(&ext0_pubkey, network).to_string(), expected_ext);
+
+            if !expected_int.is_empty() {
+                let int0 = KeyDerivationPolicy::bitcoin_key(&master, KeychainKind::Internal, 0)
+                    .unwrap();
+                let int0_pubkey = CompressedPublicKey(int0.private_key.public_key(&secp));
+                assert_eq!(Address::p2wpkh(&int0_pubkey, network).to_string(), expected_int);
+            }
+        }
+    }
+
+    #[test]
+    fn bitcoin_key_rejects_hardened_index() {
+        let master = master_key(Network::Bitcoin);
+        let err = KeyDerivationPolicy::bitcoin_key(&master, KeychainKind::External, 0x8000_0000)
+            .unwrap_err();
+        assert_eq!(err, KeyDerivationError::InvalidChildIndex(0x8000_0000));
     }
 }

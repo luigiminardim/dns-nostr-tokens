@@ -203,7 +203,7 @@ impl fmt::Display for SendTokenUsecaseError {
             ),
             Self::TokenEvicted(label) => write!(
                 formatter,
-                "mint transaction for label `{}` was evicted from the mempool",
+                "unconfirmed token transaction for label `{}` was evicted from the mempool",
                 SendTokenUsecase::format_label(label)
             ),
             Self::TokenPendingSpend {

@@ -40,11 +40,10 @@ based on these Name-Tokens.
 - **Seed & Key Management (implemented)**: Create or import a BIP39 seed phrase, derive BIP 84 receive addresses, and deterministically derive Name-Token P2PKH addresses and per-label Nostr keys.
 - **Standard Bitcoin Wallet Functions (implemented)**: Sync Standard UTXOs (BIP 84) with Bitcoin Core over JSON-RPC, check spendable balance, and send Bitcoin (`wallet create | import | address | balance | send <address> <btc>`).
 - **DNS-Nostr Name-Token Minting, Listing & Sync (implemented)**: Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (`wallet token-mint <label>`), embedding `<label>` and its derived Nostr public key in a P2PKH-locked Token UTXO isolated from Standard UTXOs, list active owned Name-Tokens as JSON (`wallet token-list`), and recover historical generic/DNS-Nostr Token UTXOs on `wallet import` with spend/reorg tracking.
-- **Nostr Integration (implemented)**: Validate and publish RFC 1035 DNS zone files as Nostr kind 1 text notes to a configured Nostr relay (`wallet dns-publish <label> --zone-file <path>`), enabling `dns_nostr_server` to resolve the token's subdomains.
+- **Nostr Integration (implemented)**: Validate and publish RFC 1035 DNS zone files as Nostr kind 1 text notes to a configured Nostr relay (`wallet dns-publish <label> --zone-file <path>`), automatically updating the token's `dns-nostr` section on-chain when missing, malformed, or bound to a different Nostr key (while preserving other protocol sections), outputting compact JSON `{"nostr_event_id":"<64-hex>","bitcoin_txid":"<64-hex>"|null}`, and enabling `dns_nostr_server` to resolve the token's subdomains.
+- **Name-Token Transfer (implemented)**: Transfer ownership of confirmed Name-Tokens to another wallet (`wallet token-send <recipient> <label>`), stripping protocol sections so the recipient can rebind their own `dns-nostr` section via `wallet dns-publish`.
 - **DNS-Nostr Name-Token Management (planned)**:
-  - Update the Nostr public key associated with a _DNS-Nostr Name-Token_, effectively changing the owner of the DNS records in the Nostr Network, which requires creating a new inscription.
-  - Transfer ownership of _DNS-Nostr Name-Tokens_ to other wallets.
-  - Revoke _DNS-Nostr Name-Tokens_.
+  - Standalone `wallet token-update` and `wallet token-revoke` commands.
 
 ### DNS-Nostr Server
 
@@ -65,7 +64,7 @@ cargo run -p dns_nostr_wallet -- wallet balance                    # spendable b
 cargo run -p dns_nostr_wallet -- wallet send <ADDRESS> <BTC>       # sign and broadcast a Bitcoin transfer
 cargo run -p dns_nostr_wallet -- wallet token-mint <LABEL>                         # mint a DNS-Nostr Token on Bitcoin
 cargo run -p dns_nostr_wallet -- wallet token-list                                   # list active owned Name-Tokens as JSON
-cargo run -p dns_nostr_wallet -- wallet dns-publish <LABEL> --zone-file <PATH>     # publish a DNS zone file to Nostr
+cargo run -p dns_nostr_wallet -- wallet dns-publish <LABEL> --zone-file <PATH>     # publish a DNS zone file to Nostr (auto-updates dns-nostr if needed; outputs JSON)
 ```
 
 Configuration is read from `DNS_NOSTR_NETWORK` (`regtest` by default, `testnet`,

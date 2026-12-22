@@ -23,7 +23,7 @@ use dns_nostr_token::label::Label;
 use dns_nostr_token::{InscriptionScriptError, MintTransactionError};
 use name_token::inscription::Inscription;
 use name_token::{NameToken, UpdateTransactionError};
-use nostr_sdk::{EventBuilder, PublicKey};
+use nostr_sdk::EventBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -54,7 +54,6 @@ pub enum WalletError {
     MintLayout(MintTransactionError),
     UpdateLayout(UpdateTransactionError),
     TokenNotFound(name_token::Label),
-    TokenMissingDnsNostrSection(Label),
     TokenPendingConfirmation(name_token::Label),
     TokenSpent(name_token::Label),
     TokenEvicted(name_token::Label),
@@ -66,10 +65,6 @@ pub enum WalletError {
     GlobalTokenIndexInconsistent {
         label: name_token::Label,
         outpoint: OutPoint,
-    },
-    TokenPubkeyMismatch {
-        label: Label,
-        expected: PublicKey,
     },
     EventSigning(String),
 }
@@ -164,12 +159,6 @@ impl fmt::Display for WalletError {
                 let label = Self::format_label(label);
                 write!(formatter, "no token found in this wallet for label `{label}`")
             }
-            Self::TokenMissingDnsNostrSection(label) => {
-                write!(
-                    formatter,
-                    "active token for label `{label}` does not contain a valid `dns-nostr` section"
-                )
-            }
             Self::TokenPendingConfirmation(label) => {
                 let label = Self::format_label(label);
                 write!(
@@ -185,7 +174,7 @@ impl fmt::Display for WalletError {
                 let label = Self::format_label(label);
                 write!(
                     formatter,
-                    "mint transaction for label `{label}` was evicted from the mempool"
+                    "unconfirmed token transaction for label `{label}` was evicted from the mempool"
                 )
             }
             Self::TokenPendingSpend {
@@ -206,10 +195,6 @@ impl fmt::Display for WalletError {
                     "local wallet token for label `{label}` (outpoint {outpoint}) is missing from the global Name-Token index; delete `name-tokens.sqlite*` and re-sync"
                 )
             }
-            Self::TokenPubkeyMismatch { label, expected } => write!(
-                formatter,
-                "confirmed token for label `{label}` does not match this wallet's derived Nostr public key ({expected})"
-            ),
             Self::EventSigning(reason) => {
                 write!(formatter, "failed to sign Nostr event: {reason}")
             }
@@ -224,6 +209,26 @@ impl std::error::Error for WalletError {}
 pub struct PreparedMint {
     pub transaction: Transaction,
     pub token_output: NameTokenOutput,
+}
+
+/// Opaque plan payload for a Same-Index Chain self-update that repairs a token's `dns-nostr`
+/// section while preserving all non-`dns-nostr` inscription sections.
+#[derive(Debug, Clone)]
+pub struct PreparedTokenSelfUpdate {
+    source: NameTokenOutput,
+    target_inscription: Inscription,
+}
+
+/// Result of classifying a `wallet dns-publish` request against the wallet and global root.
+#[derive(Debug, Clone)]
+pub enum DnsPublishPlan {
+    Ready {
+        event: nostr_sdk::Event,
+    },
+    NeedsTokenUpdate {
+        event: nostr_sdk::Event,
+        update: PreparedTokenSelfUpdate,
+    },
 }
 
 /// Lazy in-memory gap-limit lookahead index for wallet Token UTXO `P2PKH` scripts.
@@ -455,14 +460,15 @@ impl DnsNostrWallet {
     }
 
     /// Verifies that this wallet holds the confirmed global valid root Token UTXO for `label`
-    /// (`root.last_outpoint()`) whose inscribed Nostr public key matches the wallet's derived
-    /// `1237'` key, then signs and returns a Nostr kind 1 (`TextNote`) event carrying `zone_file`.
-    pub fn sign_dns_zone_event(
+    /// (`root.last_outpoint()`), pre-signs a Nostr kind 1 (`TextNote`) event carrying `zone_file`,
+    /// and classifies whether publishing can proceed immediately (`Ready`) or requires a
+    /// section-preserving Same-Index Chain self-update first (`NeedsTokenUpdate`).
+    pub fn prepare_dns_publish(
         &self,
         label: &Label,
         zone_file: &ZoneFile,
         global_root: Option<&NameToken>,
-    ) -> Result<nostr_sdk::Event, WalletError> {
+    ) -> Result<DnsPublishPlan, WalletError> {
         let nostr_keys = KeyDerivationPolicy::nostr_key(&self.master_key, label)?;
         let expected_pubkey = nostr_keys.public_key();
         let name_label = name_token::Label::try_from(label.as_bytes())
@@ -486,24 +492,31 @@ impl DnsNostrWallet {
                     spending_txid,
                 });
             }
-            let Some(inscription) = root_output.inscription() else {
-                return Err(WalletError::TokenMissingDnsNostrSection(label.clone()));
-            };
-            let Ok(token) = DnsNostrToken::try_from_inscription(&inscription) else {
-                return Err(WalletError::TokenMissingDnsNostrSection(label.clone()));
-            };
-            if token.nostr_pubkey != expected_pubkey {
-                return Err(WalletError::TokenPubkeyMismatch {
-                    label: label.clone(),
-                    expected: expected_pubkey,
-                });
-            }
-            return EventBuilder::text_note(zone_file.as_str())
+            let event = EventBuilder::text_note(zone_file.as_str())
                 .sign_with_keys(&nostr_keys)
-                .map_err(|error| WalletError::EventSigning(error.to_string()));
+                .map_err(|error| WalletError::EventSigning(error.to_string()))?;
+            let inscription = root_output
+                .inscription()
+                .ok_or(WalletError::UpdateLayout(
+                    UpdateTransactionError::MissingSourceInscription,
+                ))?;
+            if DnsNostrToken::try_from_inscription(&inscription)
+                .is_ok_and(|token| token.nostr_pubkey == expected_pubkey)
+            {
+                return Ok(DnsPublishPlan::Ready { event });
+            }
+            let target_inscription =
+                DnsNostrToken::new(label.clone(), expected_pubkey).apply_to_inscription(&inscription);
+            return Ok(DnsPublishPlan::NeedsTokenUpdate {
+                event,
+                update: PreparedTokenSelfUpdate {
+                    source: root_output.clone(),
+                    target_inscription,
+                },
+            });
         }
 
-        let mut has_active_missing_dns_nostr = false;
+        let mut confirmed_outpoint = None;
         let mut has_pending = false;
         let mut has_spent = false;
         let mut has_evicted = false;
@@ -515,18 +528,21 @@ impl DnsNostrWallet {
             if inscription.label.as_bytes() != label.as_bytes() {
                 continue;
             }
-            let dns_nostr = DnsNostrToken::try_from_inscription(&inscription).ok();
-            match (&output.status, dns_nostr) {
-                (TokenOutputStatus::Pending, None) => has_active_missing_dns_nostr = true,
-                (TokenOutputStatus::Pending, Some(_)) => has_pending = true,
-                (TokenOutputStatus::Confirmed { .. }, _) => {}
-                (TokenOutputStatus::Spent { .. }, _) => has_spent = true,
-                (TokenOutputStatus::Evicted { .. }, _) => has_evicted = true,
+            match output.status {
+                TokenOutputStatus::Confirmed { .. } => {
+                    confirmed_outpoint.get_or_insert(output.outpoint);
+                }
+                TokenOutputStatus::Pending => has_pending = true,
+                TokenOutputStatus::Spent { .. } => has_spent = true,
+                TokenOutputStatus::Evicted { .. } => has_evicted = true,
             }
         }
 
-        if has_active_missing_dns_nostr {
-            return Err(WalletError::TokenMissingDnsNostrSection(label.clone()));
+        if let Some(outpoint) = confirmed_outpoint {
+            return Err(WalletError::GlobalTokenIndexInconsistent {
+                label: name_label,
+                outpoint,
+            });
         }
         if has_pending {
             return Err(WalletError::TokenPendingConfirmation(name_label));
@@ -943,16 +959,42 @@ impl DnsNostrWallet {
             label: label.clone(),
             sections: vec![],
         };
-        let recipient_script = recipient.script_pubkey();
-        let output_0_script = expected_inscription.to_script_pubkey(&recipient_script)?;
+        self.build_and_sign_update_transaction(&source, recipient, &expected_inscription, fee_rate)
+    }
+
+    /// Builds, verifies, hybrid-signs, and finalizes a Same-Index Chain self-update transaction
+    /// locking Output 0 to `current_token_address()` without advancing `next_token_derivation_index`.
+    pub fn build_and_sign_self_update_transaction(
+        &mut self,
+        prepared: &PreparedTokenSelfUpdate,
+        fee_rate: FeeRate,
+    ) -> Result<Transaction, WalletError> {
+        let destination = self.current_token_address()?;
+        self.build_and_sign_update_transaction(
+            &prepared.source,
+            &destination,
+            &prepared.target_inscription,
+            fee_rate,
+        )
+    }
+
+    fn build_and_sign_update_transaction(
+        &mut self,
+        source: &NameTokenOutput,
+        destination: &NameTokenAddress,
+        expected_inscription: &Inscription,
+        fee_rate: FeeRate,
+    ) -> Result<Transaction, WalletError> {
+        let destination_script = destination.script_pubkey();
+        let output_0_script = expected_inscription.to_script_pubkey(&destination_script)?;
         let output_0_value = output_0_script.minimal_non_dust();
 
-        let psbt = self.build_transfer_psbt(&source, output_0_script.clone(), output_0_value, fee_rate)?;
-        let (psbt, bip84_inputs) = psbt;
+        let (psbt, bip84_inputs) =
+            self.build_update_psbt(source, output_0_script.clone(), output_0_value, fee_rate)?;
         let spent_prevouts = Self::extract_spent_prevouts(&psbt)?;
         NameToken::verify_update_transaction(
             source.outpoint,
-            &expected_inscription,
+            expected_inscription,
             &spent_prevouts,
             &psbt.unsigned_tx,
         )?;
@@ -963,17 +1005,17 @@ impl DnsNostrWallet {
             .ok_or(UpdateTransactionError::MissingTokenOutput)?;
         if output_0.script_pubkey != output_0_script {
             return Err(WalletError::TxBuild(
-                "transfer output 0 script_pubkey does not match expected recipient inscription"
+                "update output 0 script_pubkey does not match expected destination inscription"
                     .into(),
             ));
         }
         if output_0.value != output_0_value {
             return Err(WalletError::TxBuild(
-                "transfer output 0 value does not match expected minimal non-dust amount".into(),
+                "update output 0 value does not match expected minimal non-dust amount".into(),
             ));
         }
 
-        self.hybrid_sign_transfer_psbt(psbt, &source, &bip84_inputs)
+        self.hybrid_sign_update_psbt(psbt, source, &bip84_inputs)
     }
 
     /// Builds, signs, and finalizes a transaction paying `amount` to `recipient` at `fee_rate`,
@@ -1100,7 +1142,7 @@ impl DnsNostrWallet {
             .1)
     }
 
-    fn build_transfer_psbt(
+    fn build_update_psbt(
         &mut self,
         source: &NameTokenOutput,
         output_0_script: ScriptBuf,
@@ -1290,7 +1332,7 @@ impl DnsNostrWallet {
         }
     }
 
-    fn hybrid_sign_transfer_psbt(
+    fn hybrid_sign_update_psbt(
         &mut self,
         mut psbt: Psbt,
         source: &NameTokenOutput,
@@ -1299,26 +1341,14 @@ impl DnsNostrWallet {
         let secp = Secp256k1::new();
 
         // Sign BIP 84 SegWit inputs 1..N directly against the full unsigned transaction.
-        let coin_type = match self.master_key.network {
-            bitcoin::NetworkKind::Main => 0,
-            bitcoin::NetworkKind::Test => 1,
-        };
         let mut sighash_cache = SighashCache::new(&psbt.unsigned_tx);
         for (offset, (keychain, derivation_index, prev_txout)) in bip84_inputs.iter().enumerate() {
             let input_index = offset + 1;
-            let chain_index = match keychain {
-                KeychainKind::External => 0,
-                KeychainKind::Internal => 1,
-            };
-            let path = bitcoin::bip32::DerivationPath::from(vec![
-                ChildNumber::from_hardened_idx(84).unwrap(),
-                ChildNumber::from_hardened_idx(coin_type).unwrap(),
-                ChildNumber::from_hardened_idx(0).unwrap(),
-                ChildNumber::from_normal_idx(chain_index).unwrap(),
-                ChildNumber::from_normal_idx(*derivation_index)
-                    .map_err(|_| KeyDerivationError::InvalidChildIndex(*derivation_index))?,
-            ]);
-            let child_xpriv = self.master_key.derive_priv(&secp, &path)?;
+            let child_xpriv = KeyDerivationPolicy::bitcoin_key(
+                &self.master_key,
+                *keychain,
+                *derivation_index,
+            )?;
             let pubkey = child_xpriv.private_key.public_key(&secp);
             let sighash = sighash_cache
                 .p2wpkh_signature_hash(
@@ -1473,6 +1503,7 @@ impl fmt::Debug for DnsNostrWallet {
 #[cfg(test)]
 mod test_dns_nostr_wallet {
     use super::*;
+    use nostr_sdk::PublicKey;
     use bitcoin::absolute::LockTime;
     use bitcoin::block::{Header, Version as BlockVersion};
     use bitcoin::hashes::Hash;
@@ -2416,7 +2447,7 @@ mod test_dns_nostr_wallet {
     }
 
     #[test]
-    fn sign_dns_zone_event_produces_verifiable_kind_1_event() {
+    fn prepare_dns_publish_ready_produces_verifiable_kind_1_event() {
         let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
         let genesis = wallet.latest_checkpoint().block_id();
         let alice = Label::new("alice").unwrap();
@@ -2436,17 +2467,21 @@ mod test_dns_nostr_wallet {
         wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
         let global_root = make_global_root(&tx, block1_id, 0);
 
-        let event = wallet
-            .sign_dns_zone_event(&alice, &zone, Some(&global_root))
+        let plan = wallet
+            .prepare_dns_publish(&alice, &zone, Some(&global_root))
             .unwrap();
-        assert!(event.verify().is_ok());
+        match plan {
+            DnsPublishPlan::Ready { event } => assert!(event.verify().is_ok()),
+            DnsPublishPlan::NeedsTokenUpdate { .. } => panic!("expected Ready plan"),
+        }
     }
 
     #[test]
-    fn sign_dns_zone_event_ignores_foreign_pubkey_when_matching_confirmed_exists() {
+    fn prepare_dns_publish_classifies_foreign_malformed_and_duplicate_sections() {
         let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
         let genesis = wallet.latest_checkpoint().block_id();
         let alice = Label::new("alice").unwrap();
+        let alice_name = name_token::Label::try_from(alice.as_bytes()).unwrap();
         let alice_pubkey = PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap();
         let foreign_pubkey = nostr_sdk::Keys::generate().public_key();
         let zone = ZoneFile::parse(
@@ -2455,25 +2490,118 @@ mod test_dns_nostr_wallet {
         )
         .unwrap();
 
-        // Foreign output appears first, matching output second.
+        let sec = |proto: &[u8], args: &[&[u8]]| {
+            name_token::inscription::InscriptionSection::new(
+                name_token::ScriptPush::try_from(proto).unwrap(),
+                args.iter()
+                    .map(|a| name_token::ScriptPush::try_from(*a).unwrap())
+                    .collect(),
+            )
+        };
+
+        // 1. Foreign first section -> NeedsTokenUpdate (even when matching duplicate exists at idx 1).
         let tx_foreign = make_token_tx(Network::Regtest, "alice", foreign_pubkey, 0, 1);
         let tx_owned = make_token_tx(Network::Regtest, "alice", alice_pubkey, 1, 2);
-        let block1 = make_block(genesis.hash, 1, vec![tx_foreign.clone(), tx_owned]);
+        // 2. Duplicate dns-nostr with matching first section -> Ready.
+        let dup_matching_ins = Inscription {
+            label: alice_name.clone(),
+            sections: vec![
+                sec(b"dns-nostr", &[alice_pubkey.to_bytes().as_slice()]),
+                sec(b"dns-nostr", &[foreign_pubkey.to_bytes().as_slice()]),
+            ],
+        };
+        let tx_dup_matching = make_generic_token_tx(Network::Regtest, &dup_matching_ins, 2, 3);
+        // 3. Duplicate dns-nostr with foreign first section -> NeedsTokenUpdate (preserves other-proto).
+        let dup_foreign_ins = Inscription {
+            label: alice_name.clone(),
+            sections: vec![
+                sec(b"other-proto", &[b"keep-me"]),
+                sec(b"dns-nostr", &[foreign_pubkey.to_bytes().as_slice()]),
+                sec(b"dns-nostr", &[alice_pubkey.to_bytes().as_slice()]),
+            ],
+        };
+        let tx_dup_foreign = make_generic_token_tx(Network::Regtest, &dup_foreign_ins, 3, 4);
+        // 4. Malformed dns-nostr section -> NeedsTokenUpdate.
+        let malformed_ins = Inscription {
+            label: alice_name.clone(),
+            sections: vec![sec(b"dns-nostr", &[b"short"])],
+        };
+        let tx_malformed = make_generic_token_tx(Network::Regtest, &malformed_ins, 4, 5);
+
+        let block1 = make_block(
+            genesis.hash,
+            1,
+            vec![
+                tx_foreign.clone(),
+                tx_owned,
+                tx_dup_matching.clone(),
+                tx_dup_foreign.clone(),
+                tx_malformed.clone(),
+            ],
+        );
         let block1_id = BlockId {
             height: 1,
             hash: block1.block_hash(),
         };
         wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
-        let global_root = make_global_root(&tx_foreign, block1_id, 0);
 
-        let err = wallet
-            .sign_dns_zone_event(&alice, &zone, Some(&global_root))
-            .unwrap_err();
-        assert!(matches!(err, WalletError::TokenPubkeyMismatch { .. }));
+        let foreign_root = make_global_root(&tx_foreign, block1_id, 0);
+        assert!(matches!(
+            wallet
+                .prepare_dns_publish(&alice, &zone, Some(&foreign_root))
+                .unwrap(),
+            DnsPublishPlan::NeedsTokenUpdate { .. }
+        ));
+
+        let dup_matching_root = make_global_root(&tx_dup_matching, block1_id, 2);
+        assert!(matches!(
+            wallet
+                .prepare_dns_publish(&alice, &zone, Some(&dup_matching_root))
+                .unwrap(),
+            DnsPublishPlan::Ready { .. }
+        ));
+
+        let dup_foreign_root = make_global_root(&tx_dup_foreign, block1_id, 3);
+        match wallet
+            .prepare_dns_publish(&alice, &zone, Some(&dup_foreign_root))
+            .unwrap()
+        {
+            DnsPublishPlan::NeedsTokenUpdate { event, update } => {
+                assert!(event.verify().is_ok());
+                assert_eq!(update.target_inscription.sections.len(), 2);
+                assert_eq!(
+                    update.target_inscription.sections[0].protocol.as_bytes(),
+                    b"other-proto"
+                );
+                assert_eq!(
+                    DnsNostrToken::try_from_inscription(&update.target_inscription)
+                        .unwrap()
+                        .nostr_pubkey,
+                    alice_pubkey
+                );
+            }
+            DnsPublishPlan::Ready { .. } => panic!("expected NeedsTokenUpdate"),
+        }
+
+        let malformed_root = make_global_root(&tx_malformed, block1_id, 4);
+        match wallet
+            .prepare_dns_publish(&alice, &zone, Some(&malformed_root))
+            .unwrap()
+        {
+            DnsPublishPlan::NeedsTokenUpdate { update, .. } => {
+                assert_eq!(
+                    DnsNostrToken::try_from_inscription(&update.target_inscription)
+                        .unwrap()
+                        .nostr_pubkey,
+                    alice_pubkey
+                );
+            }
+            DnsPublishPlan::Ready { .. } => panic!("expected NeedsTokenUpdate"),
+        }
     }
 
     #[test]
-    fn sign_dns_zone_event_enforces_error_precedence_matrix() {
+    fn prepare_dns_publish_enforces_error_precedence_matrix() {
         let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
         let genesis = wallet.latest_checkpoint().block_id();
         let alice = Label::new("alice").unwrap();
@@ -2489,7 +2617,7 @@ mod test_dns_nostr_wallet {
 
         // 1. TokenNotFound
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
+            wallet.prepare_dns_publish(&alice, &zone, None).unwrap_err(),
             WalletError::TokenNotFound(alice_name_label.clone())
         );
 
@@ -2505,7 +2633,7 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Evicted { evicted_at: 100 },
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
+            wallet.prepare_dns_publish(&alice, &zone, None).unwrap_err(),
             WalletError::TokenEvicted(alice_name_label.clone())
         );
 
@@ -2525,27 +2653,11 @@ mod test_dns_nostr_wallet {
             },
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
+            wallet.prepare_dns_publish(&alice, &zone, None).unwrap_err(),
             WalletError::TokenSpent(alice_name_label.clone())
         );
 
-        // 4. Pending > Spent
-        let tx_pending = make_token_tx(Network::Regtest, "alice", alice_pubkey, 2, 3);
-        wallet.token_outputs.push(NameTokenOutput {
-            outpoint: OutPoint {
-                txid: tx_pending.compute_txid(),
-                vout: 0,
-            },
-            txout: tx_pending.output[0].clone(),
-            derivation_index: 2,
-            status: TokenOutputStatus::Pending,
-        });
-        assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
-            WalletError::TokenPendingConfirmation(alice_name_label)
-        );
-
-        // 5. Active missing dns-nostr section > Pending valid DNS-Nostr
+        // 4. Pending name-only token > Spent (fixes misclassification as TokenNotFound).
         let name_only_inscription = Inscription {
             label: name_token::label::Label::try_new(b"alice".to_vec()).unwrap(),
             sections: vec![],
@@ -2567,17 +2679,18 @@ mod test_dns_nostr_wallet {
             status: TokenOutputStatus::Pending,
         });
         assert_eq!(
-            wallet.sign_dns_zone_event(&alice, &zone, None).unwrap_err(),
-            WalletError::TokenMissingDnsNostrSection(alice.clone())
+            wallet.prepare_dns_publish(&alice, &zone, None).unwrap_err(),
+            WalletError::TokenPendingConfirmation(alice_name_label.clone())
         );
 
-        // 6. Confirmed mismatch when global_root points to foreign output
+        // 5. GlobalTokenIndexInconsistent > Pending when global_root is None but local Confirmed exists.
         let tx_foreign = make_token_tx(Network::Regtest, "alice", foreign_pubkey, 3, 4);
+        let foreign_outpoint = OutPoint {
+            txid: tx_foreign.compute_txid(),
+            vout: 0,
+        };
         wallet.token_outputs.push(NameTokenOutput {
-            outpoint: OutPoint {
-                txid: tx_foreign.compute_txid(),
-                vout: 0,
-            },
+            outpoint: foreign_outpoint,
             txout: tx_foreign.output[0].clone(),
             derivation_index: 3,
             status: TokenOutputStatus::Confirmed {
@@ -2585,18 +2698,24 @@ mod test_dns_nostr_wallet {
                 blockindex: 0,
             },
         });
-        let foreign_root = make_global_root(&tx_foreign, genesis, 0);
         assert_eq!(
-            wallet
-                .sign_dns_zone_event(&alice, &zone, Some(&foreign_root))
-                .unwrap_err(),
-            WalletError::TokenPubkeyMismatch {
-                label: alice.clone(),
-                expected: PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap(),
+            wallet.prepare_dns_publish(&alice, &zone, None).unwrap_err(),
+            WalletError::GlobalTokenIndexInconsistent {
+                label: alice_name_label,
+                outpoint: foreign_outpoint,
             }
         );
 
-        // 7. Confirmed matching when global_root points to matching output
+        // 6. Confirmed mismatch when global_root points to foreign output -> NeedsTokenUpdate.
+        let foreign_root = make_global_root(&tx_foreign, genesis, 0);
+        assert!(matches!(
+            wallet
+                .prepare_dns_publish(&alice, &zone, Some(&foreign_root))
+                .unwrap(),
+            DnsPublishPlan::NeedsTokenUpdate { .. }
+        ));
+
+        // 7. Confirmed matching when global_root points to matching output -> Ready.
         let tx_matching = make_token_tx(Network::Regtest, "alice", alice_pubkey, 5, 6);
         wallet.token_outputs.push(NameTokenOutput {
             outpoint: OutPoint {
@@ -2611,9 +2730,129 @@ mod test_dns_nostr_wallet {
             },
         });
         let matching_root = make_global_root(&tx_matching, genesis, 0);
-        assert!(wallet
-            .sign_dns_zone_event(&alice, &zone, Some(&matching_root))
-            .is_ok());
+        assert!(matches!(
+            wallet
+                .prepare_dns_publish(&alice, &zone, Some(&matching_root))
+                .unwrap(),
+            DnsPublishPlan::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn build_and_sign_self_update_preserves_sections_funds_dust_deficit_and_keeps_index() {
+        let (mut wallet, tip) = funded_regtest_wallet(Amount::from_sat(100_000));
+        let alice = Label::new("alice").unwrap();
+        let alice_name = name_token::Label::try_from(alice.as_bytes()).unwrap();
+        let alice_pubkey = PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap();
+        let other_section = name_token::inscription::InscriptionSection::new(
+            name_token::ScriptPush::try_from(b"other-proto".as_slice()).unwrap(),
+            vec![name_token::ScriptPush::try_from(b"payload".as_slice()).unwrap()],
+        );
+        let source_ins = Inscription {
+            label: alice_name.clone(),
+            sections: vec![other_section.clone()],
+        };
+        let tx_source = make_generic_token_tx(Network::Regtest, &source_ins, 0, 0x41);
+        let block2 = make_block(tip.hash, 2, vec![tx_source.clone()]);
+        let block2_id = BlockId {
+            height: 2,
+            hash: block2.block_hash(),
+        };
+        wallet.apply_block_connected_to(&block2, 2, tip).unwrap();
+        let global_root = make_global_root(&tx_source, block2_id, 0);
+
+        let index_before = wallet.next_token_derivation_index();
+        let expected_dest = wallet.current_token_address().unwrap();
+        let zone = ZoneFile::parse(
+            &alice,
+            "@ IN SOA . admin.example.com. 1 3600 600 86400 300\ntext IN TXT \"hi\"\n",
+        )
+        .unwrap();
+
+        let plan = wallet
+            .prepare_dns_publish(&alice, &zone, Some(&global_root))
+            .unwrap();
+        let DnsPublishPlan::NeedsTokenUpdate { update, .. } = plan else {
+            panic!("expected NeedsTokenUpdate");
+        };
+
+        let tx = wallet
+            .build_and_sign_self_update_transaction(&update, FeeRate::from_sat_per_kwu(250))
+            .unwrap();
+
+        assert_eq!(wallet.next_token_derivation_index(), index_before);
+        assert_eq!(tx.input[0].previous_output.txid, tx_source.compute_txid());
+        // Adding dns-nostr increases minimal_non_dust above source value, so BIP 84 input must be selected.
+        assert!(tx.output[0].value > tx_source.output[0].value);
+        assert!(tx.input.len() >= 2);
+        assert!(!tx.input[0].script_sig.is_empty());
+
+        let (out0_ins, locking_script) =
+            Inscription::from_txout_with_locking_script(&tx.output[0]).unwrap();
+        assert_eq!(locking_script, expected_dest.script_pubkey().as_script());
+        assert_eq!(out0_ins.sections.len(), 2);
+        assert_eq!(out0_ins.sections[0], other_section);
+        assert_eq!(
+            DnsNostrToken::try_from_inscription(&out0_ins)
+                .unwrap()
+                .nostr_pubkey,
+            alice_pubkey
+        );
+    }
+
+    #[test]
+    fn build_and_sign_self_update_rejects_oversized_inscription_script() {
+        let (mut wallet, tip) = funded_regtest_wallet(Amount::from_sat(100_000));
+        let alice = Label::new("alice").unwrap();
+        let alice_name = name_token::Label::try_from(alice.as_bytes()).unwrap();
+        let alice_pubkey = PublicKey::from_hex(ALICE_NOSTR_PUBLIC).unwrap();
+        // Pack enough bytes so the source script fits within MAX_SCRIPT_SIZE (10,000 bytes)
+        // while adding the canonical dns-nostr section pushes it over 10,000 bytes.
+        let big_arg = vec![0x42u8; 520];
+        let mut sections: Vec<_> = (0..18)
+            .map(|_| {
+                name_token::inscription::InscriptionSection::new(
+                    name_token::ScriptPush::try_from(b"p".as_slice()).unwrap(),
+                    vec![name_token::ScriptPush::try_from(big_arg.as_slice()).unwrap()],
+                )
+            })
+            .collect();
+        sections.push(name_token::inscription::InscriptionSection::new(
+            name_token::ScriptPush::try_from(b"p".as_slice()).unwrap(),
+            vec![name_token::ScriptPush::try_from(vec![0x42u8; 460].as_slice()).unwrap()],
+        ));
+        let source_ins = Inscription {
+            label: alice_name.clone(),
+            sections,
+        };
+        let target_ins = DnsNostrToken::new(alice, alice_pubkey).apply_to_inscription(&source_ins);
+        let source_script = source_ins
+            .to_script_pubkey(&expected_p2pkh_for_index(Network::Regtest, 0))
+            .unwrap();
+        let source = NameTokenOutput {
+            outpoint: OutPoint {
+                txid: Txid::from_byte_array([0x42; 32]),
+                vout: 0,
+            },
+            txout: TxOut {
+                value: source_script.minimal_non_dust(),
+                script_pubkey: source_script,
+            },
+            derivation_index: 0,
+            status: TokenOutputStatus::Confirmed {
+                block_id: tip,
+                blockindex: 0,
+            },
+        };
+        let prepared = PreparedTokenSelfUpdate {
+            source,
+            target_inscription: target_ins,
+        };
+
+        let err = wallet
+            .build_and_sign_self_update_transaction(&prepared, FeeRate::from_sat_per_kwu(250))
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InscriptionScript(_)));
     }
 
     fn make_generic_token_tx(
@@ -3163,7 +3402,7 @@ mod test_dns_nostr_wallet {
         // Pending spend hides token from active_tokens().
         assert!(wallet.active_tokens().is_empty());
 
-        // Pending spend blocks sign_dns_zone_event().
+        // Pending spend blocks prepare_dns_publish().
         let zone = ZoneFile::parse(
             &alice_dns,
             "@ IN SOA . admin.example.com. 1 3600 600 86400 300\ntext IN TXT \"hi\"\n",
@@ -3171,7 +3410,7 @@ mod test_dns_nostr_wallet {
         .unwrap();
         assert_eq!(
             wallet
-                .sign_dns_zone_event(&alice_dns, &zone, Some(&global))
+                .prepare_dns_publish(&alice_dns, &zone, Some(&global))
                 .unwrap_err(),
             WalletError::TokenPendingSpend {
                 label: alice_name.clone(),
@@ -3184,7 +3423,7 @@ mod test_dns_nostr_wallet {
         wallet.apply_evicted_txs(vec![(spending_txid, 1_700_000_020)]);
         assert_eq!(wallet.active_tokens().len(), 1);
         assert!(wallet
-            .sign_dns_zone_event(&alice_dns, &zone, Some(&global))
+            .prepare_dns_publish(&alice_dns, &zone, Some(&global))
             .is_ok());
     }
 

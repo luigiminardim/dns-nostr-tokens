@@ -1,7 +1,7 @@
 mod lists_empty_pending_confirmed_and_imported_tokens;
 mod rejects_uninitialized_wallet_and_unknown_flag;
 mod reports_non_root_validity_and_rejects_non_root_publish;
-mod tracks_generic_name_only_tokens_and_rejects_mint_and_publish;
+mod tracks_generic_name_only_tokens_and_auto_updates_on_publish;
 
 use super::utils::wallet_cli::WalletCli;
 use crate::utils::{
@@ -19,8 +19,8 @@ pub fn run_all(
         lists_empty_pending_confirmed_and_imported_tokens::run(wallet_cli, bitcoin_client),
     )?;
     passed += report_step(
-        "dns_nostr_wallet::token_list::tracks_generic_name_only_tokens_and_rejects_mint_and_publish",
-        tracks_generic_name_only_tokens_and_rejects_mint_and_publish::run(
+        "dns_nostr_wallet::token_list::tracks_generic_name_only_tokens_and_auto_updates_on_publish",
+        tracks_generic_name_only_tokens_and_auto_updates_on_publish::run(
             wallet_cli,
             bitcoin_client,
         ),
