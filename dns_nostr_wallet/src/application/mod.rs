@@ -6,6 +6,7 @@ pub mod import_wallet_usecase;
 pub mod list_tokens_usecase;
 pub mod mint_token_usecase;
 pub mod publish_dns_usecase;
+pub mod revoke_token_usecase;
 pub mod send_bitcoin_usecase;
 pub mod send_token_usecase;
 

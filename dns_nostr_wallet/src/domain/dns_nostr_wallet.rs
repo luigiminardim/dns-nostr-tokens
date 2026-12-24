@@ -10,19 +10,20 @@ use bdk_wallet::{AddressInfo, ChangeSet, KeychainKind, SignOptions, TxOrdering};
 use bip39::Mnemonic;
 use bitcoin::bip32::{ChildNumber, Xpriv};
 use bitcoin::ecdsa::Signature as EcdsaSignature;
+use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::script::Builder as ScriptBuilder;
 use bitcoin::secp256k1::{All, Message, Secp256k1};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{
     Address, Amount, Block, BlockHash, CompressedPublicKey, FeeRate, Network, OutPoint, Psbt,
-    PublicKey as BitcoinPublicKey, ScriptBuf, Transaction, TxOut, Txid, Weight,
+    PublicKey as BitcoinPublicKey, ScriptBuf, Transaction, TxOut, Txid, WPubkeyHash, Weight,
 };
 use dns_nostr_token::dns_nostr_token::DnsNostrToken;
 use dns_nostr_token::label::Label;
 use dns_nostr_token::{InscriptionScriptError, MintTransactionError};
 use name_token::inscription::Inscription;
-use name_token::{NameToken, UpdateTransactionError};
+use name_token::{NameToken, RevokeTransactionError, UpdateTransactionError};
 use nostr_sdk::EventBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -53,6 +54,7 @@ pub enum WalletError {
     InscriptionScript(InscriptionScriptError),
     MintLayout(MintTransactionError),
     UpdateLayout(UpdateTransactionError),
+    RevokeLayout(RevokeTransactionError),
     TokenNotFound(name_token::Label),
     TokenPendingConfirmation(name_token::Label),
     TokenSpent(name_token::Label),
@@ -70,7 +72,7 @@ pub enum WalletError {
 }
 
 impl WalletError {
-    fn format_label(label: &name_token::Label) -> String {
+    pub(crate) fn format_label(label: &name_token::Label) -> String {
         match std::str::from_utf8(label.as_bytes()) {
             Ok(text) if !text.chars().any(char::is_control) => text.to_owned(),
             _ => format!("0x{}", label.as_bytes().to_lower_hex_string()),
@@ -105,6 +107,12 @@ impl From<MintTransactionError> for WalletError {
 impl From<UpdateTransactionError> for WalletError {
     fn from(error: UpdateTransactionError) -> Self {
         Self::UpdateLayout(error)
+    }
+}
+
+impl From<RevokeTransactionError> for WalletError {
+    fn from(error: RevokeTransactionError) -> Self {
+        Self::RevokeLayout(error)
     }
 }
 
@@ -155,6 +163,9 @@ impl fmt::Display for WalletError {
             Self::UpdateLayout(error) => {
                 write!(formatter, "update transaction layout check failed: {error}")
             }
+            Self::RevokeLayout(error) => {
+                write!(formatter, "revoke transaction layout check failed: {error}")
+            }
             Self::TokenNotFound(label) => {
                 let label = Self::format_label(label);
                 write!(formatter, "no token found in this wallet for label `{label}`")
@@ -168,7 +179,10 @@ impl fmt::Display for WalletError {
             }
             Self::TokenSpent(label) => {
                 let label = Self::format_label(label);
-                write!(formatter, "token for label `{label}` has been spent")
+                write!(
+                    formatter,
+                    "token for label `{label}` has been spent (transferred or revoked)"
+                )
             }
             Self::TokenEvicted(label) => {
                 let label = Self::format_label(label);
@@ -591,9 +605,14 @@ impl DnsNostrWallet {
         txids
     }
 
-    /// Returns the trusted spendable balance (`confirmed + trusted_pending`).
+    /// Returns the trusted spendable balance across confirmed non-coinbase outputs,
+    /// mature coinbase outputs, and wallet-authored unconfirmed `Internal` change outputs.
     pub fn spendable_balance(&self) -> Amount {
-        self.bdk_wallet.balance().trusted_spendable()
+        self.bdk_wallet
+            .list_unspent()
+            .filter(|utxo| self.is_trusted_spendable_utxo(utxo))
+            .map(|utxo| utxo.txout.value)
+            .sum()
     }
 
     /// Reveals the next external BIP 84 receive address and stages the keychain index update.
@@ -946,7 +965,7 @@ impl DnsNostrWallet {
         global_tokens: &[NameToken],
         fee_rate: FeeRate,
     ) -> Result<Transaction, WalletError> {
-        let source = self.select_transfer_source(label, global_tokens)?;
+        let source = self.select_oldest_confirmed_token(label, global_tokens)?;
         if let Some(spending_txid) = self.pending_spend_txid(source.outpoint) {
             return Err(WalletError::TokenPendingSpend {
                 label: label.clone(),
@@ -960,6 +979,60 @@ impl DnsNostrWallet {
             sections: vec![],
         };
         self.build_and_sign_update_transaction(&source, recipient, &expected_inscription, fee_rate)
+    }
+
+    /// Builds, verifies, hybrid-signs, and finalizes a revocation transaction spending the
+    /// oldest confirmed owned Name-Token for `label` (by global `first_position`) at Input 0
+    /// into a single non-dust BIP 84 `Internal` change output with no Name-Token inscriptions,
+    /// without advancing `next_token_derivation_index`.
+    pub fn build_and_sign_revoke_transaction(
+        &mut self,
+        label: &name_token::Label,
+        global_tokens: &[NameToken],
+        fee_rate: FeeRate,
+    ) -> Result<Transaction, WalletError> {
+        let source = self.select_oldest_confirmed_token(label, global_tokens)?;
+        if let Some(spending_txid) = self.pending_spend_txid(source.outpoint) {
+            return Err(WalletError::TokenPendingSpend {
+                label: label.clone(),
+                outpoint: source.outpoint,
+                spending_txid,
+            });
+        }
+
+        let (psbt, change_info, bip84_inputs) =
+            self.build_token_spend_psbt(&source, TokenSpendOutputs::MandatoryChangeOnly, fee_rate)?;
+        let (change_script, change_dust) = change_info.ok_or_else(|| {
+            WalletError::TxBuild("revoke transaction missing mandatory internal change output".into())
+        })?;
+        let spent_prevouts = Self::extract_spent_prevouts(&psbt)?;
+        NameToken::verify_revoke_transaction(
+            source.outpoint,
+            label,
+            &spent_prevouts,
+            &psbt.unsigned_tx,
+        )?;
+        if psbt.unsigned_tx.output.len() != 1 {
+            return Err(WalletError::TxBuild(format!(
+                "revoke transaction must have exactly 1 output, got {}",
+                psbt.unsigned_tx.output.len()
+            )));
+        }
+        let output_0 = &psbt.unsigned_tx.output[0];
+        if output_0.script_pubkey != change_script {
+            return Err(WalletError::TxBuild(
+                "revoke output 0 script_pubkey does not match revealed internal change script"
+                    .into(),
+            ));
+        }
+        if output_0.value < change_dust {
+            return Err(WalletError::TxBuild(format!(
+                "revoke output 0 value {} is below dust threshold {change_dust}",
+                output_0.value
+            )));
+        }
+
+        self.hybrid_sign_token_spend_psbt(psbt, &source, &bip84_inputs)
     }
 
     /// Builds, verifies, hybrid-signs, and finalizes a Same-Index Chain self-update transaction
@@ -989,8 +1062,14 @@ impl DnsNostrWallet {
         let output_0_script = expected_inscription.to_script_pubkey(&destination_script)?;
         let output_0_value = output_0_script.minimal_non_dust();
 
-        let (psbt, bip84_inputs) =
-            self.build_update_psbt(source, output_0_script.clone(), output_0_value, fee_rate)?;
+        let (psbt, _, bip84_inputs) = self.build_token_spend_psbt(
+            source,
+            TokenSpendOutputs::InscribedWithOptionalChange {
+                script_pubkey: output_0_script.clone(),
+                value: output_0_value,
+            },
+            fee_rate,
+        )?;
         let spent_prevouts = Self::extract_spent_prevouts(&psbt)?;
         NameToken::verify_update_transaction(
             source.outpoint,
@@ -1015,7 +1094,7 @@ impl DnsNostrWallet {
             ));
         }
 
-        self.hybrid_sign_update_psbt(psbt, source, &bip84_inputs)
+        self.hybrid_sign_token_spend_psbt(psbt, source, &bip84_inputs)
     }
 
     /// Builds, signs, and finalizes a transaction paying `amount` to `recipient` at `fee_rate`,
@@ -1078,7 +1157,7 @@ impl DnsNostrWallet {
             .map(|tx| tx.tx_node.txid)
     }
 
-    fn select_transfer_source(
+    fn select_oldest_confirmed_token(
         &self,
         label: &name_token::Label,
         global_tokens: &[NameToken],
@@ -1142,22 +1221,25 @@ impl DnsNostrWallet {
             .1)
     }
 
-    fn build_update_psbt(
+    fn build_token_spend_psbt(
         &mut self,
         source: &NameTokenOutput,
-        output_0_script: ScriptBuf,
-        output_0_value: Amount,
+        target: TokenSpendOutputs,
         fee_rate: FeeRate,
-    ) -> Result<(Psbt, Vec<(KeychainKind, u32, TxOut)>), WalletError> {
-        let change_script = self
-            .bdk_wallet
-            .next_unused_address(KeychainKind::Internal)
-            .address
-            .script_pubkey();
-        let change_dust = change_script.minimal_non_dust();
+    ) -> Result<(Psbt, Option<(ScriptBuf, Amount)>, Vec<(KeychainKind, u32, TxOut)>), WalletError>
+    {
+        // Worst-case un-grinded RFC 6979 ECDSA legacy P2PKH input:
+        // outpoint (36) + scriptSig len (1) + scriptSig (108) + sequence (4) = 149 bytes
+        const LEGACY_P2PKH_INPUT_BYTES: u64 = 149;
+        // P2WPKH input weight: base (36 + 1 + 4 = 41) * 4 + witness (1 + 1 + 73 + 1 + 33 = 109) = 273 wu (~68.25 vB)
+        const P2WPKH_INPUT_WEIGHT: Weight = Weight::from_wu(41 * 4 + 109);
+        // P2WPKH output serialized size: value (8) + script len varint (1) + OP_0 <20-byte hash> (22) = 31 bytes
+        const P2WPKH_TXOUT_BYTES: u64 = 31;
+
+        let change_dust = ScriptBuf::new_p2wpkh(&WPubkeyHash::all_zeros()).minimal_non_dust();
 
         let tx_overhead_legacy = |out_count: usize| -> u64 {
-            // version (4) + in_count (1) + out_count (1) + locktime (4)
+            // version (4) + in_count (1) + out_count (varint) + locktime (4)
             4 + 1 + Self::varint_len(out_count) + 4
         };
         let tx_overhead_segwit = |in_count: usize, out_count: usize| -> Weight {
@@ -1169,66 +1251,128 @@ impl DnsNostrWallet {
         let txout_bytes = |script: &ScriptBuf| -> u64 {
             8 + Self::varint_len(script.len()) + script.len() as u64
         };
-        // Worst-case un-grinded RFC 6979 ECDSA legacy P2PKH input:
-        // outpoint (36) + scriptSig len (1) + scriptSig (108) + sequence (4) = 149 bytes
-        const LEGACY_P2PKH_INPUT_BYTES: u64 = 149;
-        // P2WPKH input weight: base (36 + 1 + 4 = 41) * 4 + witness (1 + 1 + 73 + 1 + 33 = 109) = 273 wu (~68.25 vB)
-        const P2WPKH_INPUT_WEIGHT: Weight = Weight::from_wu(41 * 4 + 109);
-        let p2wpkh_change_bytes = txout_bytes(&change_script);
-        let output_0_bytes = txout_bytes(&output_0_script);
-
-        let fee_for = |weight: Weight| -> Amount {
+        let fee_for = |weight: Weight| -> Result<Amount, WalletError> {
             fee_rate
                 .fee_wu(weight)
-                .unwrap_or(Amount::ZERO)
+                .ok_or_else(|| WalletError::TxBuild("fee calculation overflow".into()))
+        };
+        let checked_add = |lhs: Amount, rhs: Amount| -> Result<Amount, WalletError> {
+            lhs.checked_add(rhs)
+                .ok_or_else(|| WalletError::TxBuild("amount calculation overflow".into()))
         };
 
-        // 1. Try 0-BDK-input transfer (over-funded Token UTXO).
-        let weight_1_1 = Weight::from_non_witness_data_size(
-            tx_overhead_legacy(1) + LEGACY_P2PKH_INPUT_BYTES + output_0_bytes,
-        );
-        let fee_1_1 = fee_for(weight_1_1);
-        if source.txout.value >= output_0_value + fee_1_1 {
-            let weight_1_2 = Weight::from_non_witness_data_size(
-                tx_overhead_legacy(2)
-                    + LEGACY_P2PKH_INPUT_BYTES
-                    + output_0_bytes
-                    + p2wpkh_change_bytes,
-            );
-            let fee_1_2 = fee_for(weight_1_2);
-            let mut outputs = vec![bitcoin::TxOut {
-                value: output_0_value,
-                script_pubkey: output_0_script,
-            }];
-            if source.txout.value >= output_0_value + fee_1_2 + change_dust {
-                outputs.push(bitcoin::TxOut {
-                    value: source.txout.value - output_0_value - fee_1_2,
-                    script_pubkey: change_script,
-                });
-            }
-            let unsigned_tx = Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: bitcoin::absolute::LockTime::ZERO,
-                input: vec![bitcoin::TxIn {
+        let assemble_psbt =
+            |selected: &[(OutPoint, KeychainKind, u32, TxOut)],
+             outputs: Vec<TxOut>|
+             -> Result<(Psbt, Vec<(KeychainKind, u32, TxOut)>), WalletError> {
+                let mut inputs = Vec::with_capacity(1 + selected.len());
+                inputs.push(bitcoin::TxIn {
                     previous_output: source.outpoint,
                     script_sig: ScriptBuf::new(),
                     sequence: bitcoin::Sequence::MAX,
                     witness: bitcoin::Witness::new(),
-                }],
-                output: outputs,
+                });
+                for (op, _, _, _) in selected {
+                    inputs.push(bitcoin::TxIn {
+                        previous_output: *op,
+                        script_sig: ScriptBuf::new(),
+                        sequence: bitcoin::Sequence::MAX,
+                        witness: bitcoin::Witness::new(),
+                    });
+                }
+                let unsigned_tx = Transaction {
+                    version: bitcoin::transaction::Version::TWO,
+                    lock_time: bitcoin::absolute::LockTime::ZERO,
+                    input: inputs,
+                    output: outputs,
+                };
+                let mut psbt = Psbt::from_unsigned_tx(unsigned_tx)
+                    .map_err(|error| WalletError::TxBuild(error.to_string()))?;
+                psbt.inputs[0].witness_utxo = Some(source.txout.clone());
+                let mut bip84_inputs = Vec::with_capacity(selected.len());
+                for (idx, (_, keychain, derivation_index, prev_txout)) in
+                    selected.iter().enumerate()
+                {
+                    psbt.inputs[idx + 1].witness_utxo = Some(prev_txout.clone());
+                    bip84_inputs.push((*keychain, *derivation_index, prev_txout.clone()));
+                }
+                Ok((psbt, bip84_inputs))
             };
-            let mut psbt = Psbt::from_unsigned_tx(unsigned_tx)
-                .map_err(|error| WalletError::TxBuild(error.to_string()))?;
-            psbt.inputs[0].witness_utxo = Some(source.txout.clone());
-            return Ok((psbt, Vec::new()));
+
+        let output_0_bytes = match &target {
+            TokenSpendOutputs::InscribedWithOptionalChange { script_pubkey, .. } => {
+                txout_bytes(script_pubkey)
+            }
+            TokenSpendOutputs::MandatoryChangeOnly => P2WPKH_TXOUT_BYTES,
+        };
+
+        // 1. Try 0-BIP-84-input legacy transaction.
+        let weight_1_1 = Weight::from_non_witness_data_size(
+            tx_overhead_legacy(1) + LEGACY_P2PKH_INPUT_BYTES + output_0_bytes,
+        );
+        let fee_1_1 = fee_for(weight_1_1)?;
+        let legacy_needed = match &target {
+            TokenSpendOutputs::InscribedWithOptionalChange { value, .. } => {
+                checked_add(*value, fee_1_1)?
+            }
+            TokenSpendOutputs::MandatoryChangeOnly => checked_add(fee_1_1, change_dust)?,
+        };
+        if source.txout.value >= legacy_needed {
+            match target {
+                TokenSpendOutputs::InscribedWithOptionalChange {
+                    script_pubkey,
+                    value,
+                } => {
+                    let weight_1_2 = Weight::from_non_witness_data_size(
+                        tx_overhead_legacy(2)
+                            + LEGACY_P2PKH_INPUT_BYTES
+                            + output_0_bytes
+                            + P2WPKH_TXOUT_BYTES,
+                    );
+                    let fee_1_2 = fee_for(weight_1_2)?;
+                    let min_with_change = checked_add(checked_add(value, fee_1_2)?, change_dust)?;
+                    let mut outputs = vec![TxOut {
+                        value,
+                        script_pubkey,
+                    }];
+                    if source.txout.value >= min_with_change {
+                        let change_script = self
+                            .bdk_wallet
+                            .next_unused_address(KeychainKind::Internal)
+                            .address
+                            .script_pubkey();
+                        outputs.push(TxOut {
+                            value: source.txout.value - value - fee_1_2,
+                            script_pubkey: change_script,
+                        });
+                    }
+                    let (psbt, bip84_inputs) = assemble_psbt(&[], outputs)?;
+                    return Ok((psbt, None, bip84_inputs));
+                }
+                TokenSpendOutputs::MandatoryChangeOnly => {
+                    let change_script = self
+                        .bdk_wallet
+                        .next_unused_address(KeychainKind::Internal)
+                        .address
+                        .script_pubkey();
+                    let outputs = vec![TxOut {
+                        value: source.txout.value - fee_1_1,
+                        script_pubkey: change_script.clone(),
+                    }];
+                    let (psbt, bip84_inputs) = assemble_psbt(&[], outputs)?;
+                    return Ok((psbt, Some((change_script, change_dust)), bip84_inputs));
+                }
+            }
         }
 
-        // 2. Select spendable BIP 84 UTXOs to cover output 0 + fees (excluding unspendable outpoints).
+        // 2. Select economical spendable BIP 84 UTXOs to co-fund via hybrid SegWit.
+        let marginal_input_fee = fee_for(P2WPKH_INPUT_WEIGHT)?;
         let excluded: HashSet<OutPoint> = self.unspendable_outpoints().into_iter().collect();
         let mut candidates: Vec<(OutPoint, KeychainKind, u32, TxOut)> = self
             .bdk_wallet
             .list_unspent()
             .filter(|utxo| !excluded.contains(&utxo.outpoint))
+            .filter(|utxo| utxo.txout.value > marginal_input_fee)
             .map(|utxo| {
                 (
                     utxo.outpoint,
@@ -1248,74 +1392,81 @@ impl DnsNostrWallet {
 
         let mut selected: Vec<(OutPoint, KeychainKind, u32, TxOut)> = Vec::new();
         let mut total_in = source.txout.value;
+        let mut last_segwit_needed = legacy_needed;
+
         for (outpoint, keychain, derivation_index, txout) in candidates {
             selected.push((outpoint, keychain, derivation_index, txout.clone()));
-            total_in += txout.value;
+            total_in = checked_add(total_in, txout.value)?;
             let in_count = 1 + selected.len();
-            let weight_no_change = tx_overhead_segwit(in_count, 1)
+            // +1 wu accounts for legacy Input 0's 0x00 witness-item-count byte in SegWit serialization.
+            let weight_1_out = tx_overhead_segwit(in_count, 1)
                 + Weight::from_non_witness_data_size(LEGACY_P2PKH_INPUT_BYTES + output_0_bytes)
+                + Weight::from_wu(1)
                 + P2WPKH_INPUT_WEIGHT * (selected.len() as u64);
-            let fee_no_change = fee_for(weight_no_change);
-            if total_in >= output_0_value + fee_no_change {
-                let weight_with_change = tx_overhead_segwit(in_count, 2)
-                    + Weight::from_non_witness_data_size(
-                        LEGACY_P2PKH_INPUT_BYTES + output_0_bytes + p2wpkh_change_bytes,
-                    )
-                    + P2WPKH_INPUT_WEIGHT * (selected.len() as u64);
-                let fee_with_change = fee_for(weight_with_change);
-
-                let mut outputs = vec![bitcoin::TxOut {
-                    value: output_0_value,
-                    script_pubkey: output_0_script,
-                }];
-                if total_in >= output_0_value + fee_with_change + change_dust {
-                    outputs.push(bitcoin::TxOut {
-                        value: total_in - output_0_value - fee_with_change,
-                        script_pubkey: change_script,
-                    });
+            let fee_1_out = fee_for(weight_1_out)?;
+            let needed = match &target {
+                TokenSpendOutputs::InscribedWithOptionalChange { value, .. } => {
+                    checked_add(*value, fee_1_out)?
                 }
+                TokenSpendOutputs::MandatoryChangeOnly => checked_add(fee_1_out, change_dust)?,
+            };
+            last_segwit_needed = needed;
 
-                let mut inputs = Vec::with_capacity(in_count);
-                inputs.push(bitcoin::TxIn {
-                    previous_output: source.outpoint,
-                    script_sig: ScriptBuf::new(),
-                    sequence: bitcoin::Sequence::MAX,
-                    witness: bitcoin::Witness::new(),
-                });
-                for (op, _, _, _) in &selected {
-                    inputs.push(bitcoin::TxIn {
-                        previous_output: *op,
-                        script_sig: ScriptBuf::new(),
-                        sequence: bitcoin::Sequence::MAX,
-                        witness: bitcoin::Witness::new(),
-                    });
+            if total_in >= needed {
+                match target {
+                    TokenSpendOutputs::InscribedWithOptionalChange {
+                        script_pubkey,
+                        value,
+                    } => {
+                        let weight_2_out = tx_overhead_segwit(in_count, 2)
+                            + Weight::from_non_witness_data_size(
+                                LEGACY_P2PKH_INPUT_BYTES + output_0_bytes + P2WPKH_TXOUT_BYTES,
+                            )
+                            + Weight::from_wu(1)
+                            + P2WPKH_INPUT_WEIGHT * (selected.len() as u64);
+                        let fee_2_out = fee_for(weight_2_out)?;
+                        let min_with_change =
+                            checked_add(checked_add(value, fee_2_out)?, change_dust)?;
+                        let mut outputs = vec![TxOut {
+                            value,
+                            script_pubkey,
+                        }];
+                        if total_in >= min_with_change {
+                            let change_script = self
+                                .bdk_wallet
+                                .next_unused_address(KeychainKind::Internal)
+                                .address
+                                .script_pubkey();
+                            outputs.push(TxOut {
+                                value: total_in - value - fee_2_out,
+                                script_pubkey: change_script,
+                            });
+                        }
+                        let (psbt, bip84_inputs) = assemble_psbt(&selected, outputs)?;
+                        return Ok((psbt, None, bip84_inputs));
+                    }
+                    TokenSpendOutputs::MandatoryChangeOnly => {
+                        let change_script = self
+                            .bdk_wallet
+                            .next_unused_address(KeychainKind::Internal)
+                            .address
+                            .script_pubkey();
+                        let outputs = vec![TxOut {
+                            value: total_in - fee_1_out,
+                            script_pubkey: change_script.clone(),
+                        }];
+                        let (psbt, bip84_inputs) = assemble_psbt(&selected, outputs)?;
+                        return Ok((psbt, Some((change_script, change_dust)), bip84_inputs));
+                    }
                 }
-
-                let unsigned_tx = Transaction {
-                    version: bitcoin::transaction::Version::TWO,
-                    lock_time: bitcoin::absolute::LockTime::ZERO,
-                    input: inputs,
-                    output: outputs,
-                };
-                let mut psbt = Psbt::from_unsigned_tx(unsigned_tx)
-                    .map_err(|error| WalletError::TxBuild(error.to_string()))?;
-                psbt.inputs[0].witness_utxo = Some(source.txout.clone());
-                let mut bip84_inputs = Vec::with_capacity(selected.len());
-                for (idx, (_, keychain, derivation_index, prev_txout)) in
-                    selected.iter().enumerate()
-                {
-                    psbt.inputs[idx + 1].witness_utxo = Some(prev_txout.clone());
-                    bip84_inputs.push((*keychain, *derivation_index, prev_txout.clone()));
-                }
-                return Ok((psbt, bip84_inputs));
             }
         }
 
-        let in_count = 1 + selected.len();
-        let needed_weight = tx_overhead_segwit(in_count, 1)
-            + Weight::from_non_witness_data_size(LEGACY_P2PKH_INPUT_BYTES + output_0_bytes)
-            + P2WPKH_INPUT_WEIGHT * (selected.len() as u64);
-        let needed = output_0_value + fee_for(needed_weight);
+        let needed = if selected.is_empty() {
+            legacy_needed
+        } else {
+            last_segwit_needed
+        };
         Err(WalletError::InsufficientFunds {
             needed,
             available: total_in,
@@ -1332,7 +1483,7 @@ impl DnsNostrWallet {
         }
     }
 
-    fn hybrid_sign_update_psbt(
+    fn hybrid_sign_token_spend_psbt(
         &mut self,
         mut psbt: Psbt,
         source: &NameTokenOutput,
@@ -1453,37 +1604,68 @@ impl DnsNostrWallet {
             .collect()
     }
 
-    fn unspendable_outpoints(&self) -> Vec<OutPoint> {
+    fn is_trusted_spendable_utxo(&self, utxo: &bdk_wallet::LocalOutput) -> bool {
         const COINBASE_MATURITY: u32 = 100;
         let tip_height = self.bdk_wallet.latest_checkpoint().height();
+        let wallet_tx = self.bdk_wallet.get_tx(utxo.outpoint.txid);
 
+        if let Some(ref tx) = wallet_tx {
+            if tx.tx_node.tx.is_coinbase() {
+                return match utxo.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => {
+                        let confirmations = tip_height
+                            .checked_sub(anchor.block_id.height)
+                            .map_or(0, |delta| delta + 1);
+                        confirmations >= COINBASE_MATURITY
+                    }
+                    ChainPosition::Unconfirmed { .. } => false,
+                };
+            }
+        }
+
+        if matches!(utxo.chain_position, ChainPosition::Confirmed { .. }) {
+            return true;
+        }
+
+        if utxo.keychain == KeychainKind::External {
+            return false;
+        }
+
+        // Unconfirmed Internal change output: trust iff the creating transaction is present and
+        // spends at least one BDK-owned BIP 84 input or a confirmed wallet-owned NameTokenOutput.
+        let Some(tx) = wallet_tx else {
+            return false;
+        };
+        let (sent, _) = self.bdk_wallet.sent_and_received(&tx.tx_node.tx);
+        if sent > Amount::ZERO {
+            return true;
+        }
+        self.token_outputs.iter().any(|token| {
+            matches!(token.status, TokenOutputStatus::Confirmed { .. })
+                && tx
+                    .tx_node
+                    .tx
+                    .input
+                    .iter()
+                    .any(|txin| txin.previous_output == token.outpoint)
+        })
+    }
+
+    fn unspendable_outpoints(&self) -> Vec<OutPoint> {
         self.bdk_wallet
             .list_unspent()
-            .filter(|utxo| {
-                let is_unconfirmed_external = utxo.keychain == KeychainKind::External
-                    && utxo.chain_position.is_unconfirmed();
-                let is_immature_coinbase = self
-                    .bdk_wallet
-                    .get_tx(utxo.outpoint.txid)
-                    .is_some_and(|wallet_tx| {
-                        if !wallet_tx.tx_node.tx.is_coinbase() {
-                            return false;
-                        }
-                        match utxo.chain_position {
-                            ChainPosition::Confirmed { anchor, .. } => {
-                                let confirmations = tip_height
-                                    .checked_sub(anchor.block_id.height)
-                                    .map_or(0, |delta| delta + 1);
-                                confirmations < COINBASE_MATURITY
-                            }
-                            ChainPosition::Unconfirmed { .. } => true,
-                        }
-                    });
-                is_unconfirmed_external || is_immature_coinbase
-            })
+            .filter(|utxo| !self.is_trusted_spendable_utxo(utxo))
             .map(|utxo| utxo.outpoint)
             .collect()
     }
+}
+
+enum TokenSpendOutputs {
+    InscribedWithOptionalChange {
+        script_pubkey: ScriptBuf,
+        value: Amount,
+    },
+    MandatoryChangeOnly,
 }
 
 impl fmt::Debug for DnsNostrWallet {
@@ -3665,6 +3847,265 @@ mod test_dns_nostr_wallet {
                 .build_and_sign_transfer_transaction(&recipient, &label, &[], FeeRate::from_sat_per_kwu(250))
                 .unwrap_err(),
             WalletError::TokenPendingConfirmation(label)
+        );
+    }
+
+    #[test]
+    fn revokes_confirmed_token_self_funded_trusts_change_and_keeps_index() {
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let label = name_token::Label::try_from(b"alice".as_slice()).unwrap();
+        let ins = Inscription {
+            label: label.clone(),
+            sections: vec![],
+        };
+        let token_tx = make_generic_token_tx(Network::Regtest, &ins, 0, 0xa1);
+        let token_value = token_tx.output[0].value;
+        assert!(token_value >= Amount::from_sat(579));
+        let token_outpoint = OutPoint {
+            txid: token_tx.compute_txid(),
+            vout: 0,
+        };
+        let tip = wallet.latest_checkpoint().block_id();
+        let block = make_block(tip.hash, 1, vec![token_tx.clone()]);
+        wallet.apply_block_connected_to(&block, 1, tip).unwrap();
+        let global = make_global_token(1, 0, &token_tx, ins);
+        assert_eq!(wallet.next_token_derivation_index(), 1);
+        assert_eq!(wallet.spendable_balance(), Amount::ZERO);
+
+        let fee_rate = FeeRate::from_sat_per_kwu(250); // 1 sat/vB
+        let revoke_tx = wallet
+            .build_and_sign_revoke_transaction(&label, &[global], fee_rate)
+            .unwrap();
+        assert_eq!(revoke_tx.input.len(), 1);
+        assert_eq!(revoke_tx.input[0].previous_output, token_outpoint);
+        assert!(!revoke_tx.input[0].script_sig.is_empty());
+        assert_eq!(revoke_tx.output.len(), 1);
+        assert!(Inscription::from_txout(&revoke_tx.output[0]).is_none());
+        assert!(revoke_tx.output[0].script_pubkey.is_p2wpkh());
+        // 1-in/1-out legacy P2PKH->P2WPKH: 10 + 149 + 31 = 190 vB => 190 sats fee at 1 sat/vB
+        let expected_change = token_value - Amount::from_sat(190);
+        assert_eq!(revoke_tx.output[0].value, expected_change);
+        assert_eq!(wallet.next_token_derivation_index(), 1);
+
+        let revoke_txid = revoke_tx.compute_txid();
+        wallet.record_broadcasted_transaction(revoke_tx, 1_700_000_010);
+        assert!(wallet.active_tokens().is_empty());
+        assert_eq!(wallet.pending_spend_txid(token_outpoint), Some(revoke_txid));
+        assert_eq!(wallet.spendable_balance(), expected_change);
+        assert!(wallet.unspendable_outpoints().is_empty());
+        assert!(wallet.unconfirmed_txids().contains(&revoke_txid));
+    }
+
+    #[test]
+    fn co_funds_low_value_token_and_skips_uneconomical_dust_utxos() {
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        // Add an uneconomical dust BIP 84 UTXO (50 sats <= 69 sats marginal fee at 1 sat/vB).
+        fund_wallet_bdk_utxo(&mut wallet, Amount::from_sat(50), 0xb1);
+        // Add an economical BIP 84 UTXO (500 sats).
+        fund_wallet_bdk_utxo(&mut wallet, Amount::from_sat(500), 0xb2);
+
+        let label = name_token::Label::try_from(b"lowval".as_slice()).unwrap();
+        let ins = Inscription {
+            label: label.clone(),
+            sections: vec![],
+        };
+        let script_0 = ins
+            .to_script_pubkey(&expected_p2pkh_for_index(Network::Regtest, 0))
+            .unwrap();
+        let token_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0xb3; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(400),
+                script_pubkey: script_0,
+            }],
+        };
+        let tip = wallet.latest_checkpoint().block_id();
+        let block = make_block(tip.hash, 3, vec![token_tx.clone()]);
+        wallet
+            .apply_block_connected_to(&block, tip.height + 1, tip)
+            .unwrap();
+        let global = make_global_token(tip.height + 1, 0, &token_tx, ins);
+
+        let fee_rate = FeeRate::from_sat_per_kwu(250); // 1 sat/vB
+        let revoke_tx = wallet
+            .build_and_sign_revoke_transaction(&label, &[global], fee_rate)
+            .unwrap();
+        // Must pick only the 500-sat UTXO, skipping the 50-sat dust UTXO.
+        assert_eq!(revoke_tx.input.len(), 2);
+        assert_eq!(revoke_tx.output.len(), 1);
+        // Hybrid SegWit weight:
+        // overhead (10 * 4 + 2 = 42) + legacy in + p2wpkh out ((149 + 31) * 4 = 720)
+        // + legacy witness byte (1) + P2WPKH input (273) = 1036 wu = 259 vB => 259 sats fee
+        let expected_fee = Amount::from_sat(259);
+        assert_eq!(
+            revoke_tx.output[0].value,
+            Amount::from_sat(400 + 500) - expected_fee
+        );
+    }
+
+    #[test]
+    fn revoke_insufficient_funds_reports_exact_shortfall_and_leaves_no_staged_address() {
+        // Case 1: 0 BIP 84 candidates -> legacy 1-in/1-out shortfall (190 + 294 = 484 sats).
+        let mut wallet_legacy = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let label = name_token::Label::try_from(b"poor".as_slice()).unwrap();
+        let ins = Inscription {
+            label: label.clone(),
+            sections: vec![],
+        };
+        let script_0 = ins
+            .to_script_pubkey(&expected_p2pkh_for_index(Network::Regtest, 0))
+            .unwrap();
+        let token_tx = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: Txid::from_byte_array([0xc1; 32]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(400),
+                script_pubkey: script_0.clone(),
+            }],
+        };
+        let tip = wallet_legacy.latest_checkpoint().block_id();
+        let block = make_block(tip.hash, 1, vec![token_tx.clone()]);
+        wallet_legacy
+            .apply_block_connected_to(&block, 1, tip)
+            .unwrap();
+        let global = make_global_token(1, 0, &token_tx, ins.clone());
+        wallet_legacy.clear_staged_changes();
+
+        let err = wallet_legacy
+            .build_and_sign_revoke_transaction(&label, &[global.clone()], FeeRate::from_sat_per_kwu(250))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            WalletError::InsufficientFunds {
+                needed: Amount::from_sat(484),
+                available: Amount::from_sat(400),
+                immature: Amount::ZERO,
+            }
+        );
+        assert!(!wallet_legacy.has_staged_changes());
+
+        // Case 2: 1 economical BIP 84 candidate (100 sats) -> SegWit shortfall (259 + 294 = 553 sats).
+        fund_wallet_bdk_utxo(&mut wallet_legacy, Amount::from_sat(100), 0xc2);
+        wallet_legacy.clear_staged_changes();
+        let err_segwit = wallet_legacy
+            .build_and_sign_revoke_transaction(&label, &[global], FeeRate::from_sat_per_kwu(250))
+            .unwrap_err();
+        assert_eq!(
+            err_segwit,
+            WalletError::InsufficientFunds {
+                needed: Amount::from_sat(553),
+                available: Amount::from_sat(500),
+                immature: Amount::ZERO,
+            }
+        );
+        assert!(!wallet_legacy.has_staged_changes());
+    }
+
+    #[test]
+    fn utxo_trust_enforces_coinbase_maturity_and_external_exclusion() {
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let addr = wallet.reveal_next_bitcoin_address().address;
+        let genesis = wallet.latest_checkpoint().block_id();
+
+        let coinbase = make_coinbase_tx(&addr, Amount::from_btc(50.0).unwrap());
+        let block1 = make_block(genesis.hash, 1, vec![coinbase]);
+        wallet.apply_block_connected_to(&block1, 1, genesis).unwrap();
+        let mut tip = wallet.latest_checkpoint().block_id();
+
+        // Advance to height 99 (99 confirmations) -> still immature.
+        for height in 2..=99 {
+            let block = make_block(tip.hash, height, vec![]);
+            wallet
+                .apply_block_connected_to(&block, height, tip)
+                .unwrap();
+            tip = wallet.latest_checkpoint().block_id();
+        }
+        assert_eq!(wallet.spendable_balance(), Amount::ZERO);
+        assert_eq!(wallet.unspendable_outpoints().len(), 1);
+
+        // Advance to height 100 (100 confirmations) -> mature & spendable.
+        let block100 = make_block(tip.hash, 100, vec![]);
+        wallet.apply_block_connected_to(&block100, 100, tip).unwrap();
+        assert_eq!(wallet.spendable_balance(), Amount::from_btc(50.0).unwrap());
+        assert!(wallet.unspendable_outpoints().is_empty());
+
+        // Unconfirmed external receive is excluded from spendable balance and coin selection.
+        let ext_tx = make_funding_tx(&addr, Amount::from_sat(10_000), 0xd1);
+        wallet.record_broadcasted_transaction(ext_tx, 1_700_000_500);
+        assert_eq!(wallet.spendable_balance(), Amount::from_btc(50.0).unwrap());
+        assert_eq!(wallet.unspendable_outpoints().len(), 1);
+    }
+
+    #[test]
+    fn revoke_selects_oldest_duplicate_and_blocks_pending_spend_without_fallthrough() {
+        let mut wallet = DnsNostrWallet::new(&sample_mnemonic(), Network::Regtest).unwrap();
+        let label = name_token::Label::try_from(b"dup".as_slice()).unwrap();
+        let ins = Inscription {
+            label: label.clone(),
+            sections: vec![],
+        };
+        let older_tx = make_generic_token_tx(Network::Regtest, &ins, 0, 0xe1);
+        let newer_tx = make_generic_token_tx(Network::Regtest, &ins, 1, 0xe2);
+        let tip = wallet.latest_checkpoint().block_id();
+        let block = make_block(tip.hash, 1, vec![older_tx.clone(), newer_tx.clone()]);
+        wallet.apply_block_connected_to(&block, 1, tip).unwrap();
+
+        let older_global = make_global_token(1, 0, &older_tx, ins.clone());
+        let newer_global = make_global_token(5, 0, &newer_tx, ins);
+        let global_tokens = vec![newer_global, older_global];
+
+        let tx = wallet
+            .build_and_sign_revoke_transaction(&label, &global_tokens, FeeRate::from_sat_per_kwu(250))
+            .unwrap();
+        let older_outpoint = OutPoint {
+            txid: older_tx.compute_txid(),
+            vout: 0,
+        };
+        assert_eq!(tx.input[0].previous_output, older_outpoint);
+
+        let spending_txid = tx.compute_txid();
+        wallet.record_broadcasted_transaction(tx, 1_700_000_010);
+
+        let err = wallet
+            .build_and_sign_revoke_transaction(&label, &global_tokens, FeeRate::from_sat_per_kwu(250))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            WalletError::TokenPendingSpend {
+                label: label.clone(),
+                outpoint: older_outpoint,
+                spending_txid,
+            }
+        );
+
+        let err_missing = wallet
+            .build_and_sign_revoke_transaction(&label, &[], FeeRate::from_sat_per_kwu(250))
+            .unwrap_err();
+        assert_eq!(
+            err_missing,
+            WalletError::GlobalTokenIndexInconsistent {
+                label,
+                outpoint: older_outpoint,
+            }
         );
     }
 }

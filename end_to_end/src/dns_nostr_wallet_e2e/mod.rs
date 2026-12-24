@@ -7,6 +7,7 @@ mod send_e2e;
 mod token_address_e2e;
 mod token_e2e;
 mod token_list_e2e;
+mod token_revoke_e2e;
 mod token_send_e2e;
 pub(crate) mod utils;
 
@@ -29,6 +30,7 @@ pub fn run_all(
     passed += token_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += token_address_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += token_send_e2e::run_all(&wallet_cli, bitcoin_client)?;
+    passed += token_revoke_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += token_list_e2e::run_all(&wallet_cli, bitcoin_client)?;
     passed += dns_publish_e2e::run_all(&wallet_cli, bitcoin_client)?;
     Ok(passed)

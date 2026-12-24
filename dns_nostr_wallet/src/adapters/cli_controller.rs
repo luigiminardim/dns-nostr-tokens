@@ -10,6 +10,7 @@ use crate::application::import_wallet_usecase::{ImportWalletUsecase, ImportWalle
 use crate::application::list_tokens_usecase::{ListTokensUsecase, ListTokensUsecaseError};
 use crate::application::mint_token_usecase::{MintTokenUsecase, MintTokenUsecaseError};
 use crate::application::publish_dns_usecase::{PublishDnsUsecase, PublishDnsUsecaseError};
+use crate::application::revoke_token_usecase::{RevokeTokenUsecase, RevokeTokenUsecaseError};
 use crate::application::send_bitcoin_usecase::{SendBitcoinUsecase, SendBitcoinUsecaseError};
 use crate::application::send_token_usecase::{SendTokenUsecase, SendTokenUsecaseError};
 use crate::domain::name_token_output::{ActiveTokenStatus, ListedNameToken, TokenValidityStatus};
@@ -76,6 +77,17 @@ pub enum WalletCommand {
         /// UTF-8 Name-Token label to transfer (0..=520 bytes)
         label: String,
     },
+    /// Permanently revoke the oldest confirmed owned Name-Token for `<label>` (by global
+    /// `first_position`). If this wallet owns both a `valid` root token and a `non_root` duplicate
+    /// for the same label, the root token is revoked first; if a competing third-party `non_root`
+    /// token exists, revoking the root may promote it to global root. Remaining satoshis are
+    /// returned to a standard BIP 84 change output (never burned via `OP_RETURN`). Does not delete
+    /// Nostr relay events: re-minting the same label in the same wallet later resumes serving
+    /// prior relay zone files upon confirmation. Prints only `<txid>`.
+    TokenRevoke {
+        /// UTF-8 Name-Token label to revoke (0..=520 bytes)
+        label: String,
+    },
     /// Sync with Bitcoin Core and print active wallet-owned Name-Token UTXOs on the `0x6E616D65` chain as compact JSON,
     /// including each token's global First-is-Root `validity` (`"valid"`, `"non_root"`, or `"pending"`).
     TokenList,
@@ -106,6 +118,7 @@ pub enum CliControllerError {
     SendBitcoin(SendBitcoinUsecaseError),
     MintToken(MintTokenUsecaseError),
     SendToken(SendTokenUsecaseError),
+    RevokeToken(RevokeTokenUsecaseError),
     ListTokens(ListTokensUsecaseError),
     PublishDns(PublishDnsUsecaseError),
     Serialization(String),
@@ -125,6 +138,7 @@ pub struct WalletUsecases {
     pub send_bitcoin: SendBitcoinUsecase,
     pub mint_token: MintTokenUsecase,
     pub send_token: SendTokenUsecase,
+    pub revoke_token: RevokeTokenUsecase,
     pub list_tokens: ListTokensUsecase,
     pub publish_dns: PublishDnsUsecase,
 }
@@ -166,6 +180,7 @@ impl CliController {
             WalletCommand::TokenMint { label } => self.mint_token(&label),
             WalletCommand::TokenAddress => self.token_address(),
             WalletCommand::TokenSend { recipient, label } => self.token_send(&recipient, &label),
+            WalletCommand::TokenRevoke { label } => self.token_revoke(&label),
             WalletCommand::TokenList => self.token_list(),
             WalletCommand::DnsPublish { label, zone_file } => {
                 self.dns_publish(&label, zone_file)
@@ -221,6 +236,11 @@ impl CliController {
 
     fn token_send(&self, recipient: &str, label: &str) -> Result<String, CliControllerError> {
         let txid = self.usecases.send_token.execute(recipient, label)?;
+        Ok(txid.to_string())
+    }
+
+    fn token_revoke(&self, label: &str) -> Result<String, CliControllerError> {
+        let txid = self.usecases.revoke_token.execute(label)?;
         Ok(txid.to_string())
     }
 
@@ -318,6 +338,12 @@ impl From<SendTokenUsecaseError> for CliControllerError {
     }
 }
 
+impl From<RevokeTokenUsecaseError> for CliControllerError {
+    fn from(error: RevokeTokenUsecaseError) -> Self {
+        Self::RevokeToken(error)
+    }
+}
+
 impl From<ListTokensUsecaseError> for CliControllerError {
     fn from(error: ListTokensUsecaseError) -> Self {
         Self::ListTokens(error)
@@ -341,6 +367,7 @@ impl fmt::Display for CliControllerError {
             Self::SendBitcoin(error) => write!(formatter, "{error}"),
             Self::MintToken(error) => write!(formatter, "{error}"),
             Self::SendToken(error) => write!(formatter, "{error}"),
+            Self::RevokeToken(error) => write!(formatter, "{error}"),
             Self::ListTokens(error) => write!(formatter, "{error}"),
             Self::PublishDns(error) => write!(formatter, "{error}"),
             Self::Serialization(error) => write!(formatter, "failed to serialize JSON output: {error}"),
@@ -514,6 +541,12 @@ mod test_cli_controller {
                 Arc::clone(&blockchain),
                 Arc::clone(&name_token_service),
             ),
+            revoke_token: RevokeTokenUsecase::new(
+                network,
+                Arc::clone(&repository),
+                Arc::clone(&blockchain),
+                Arc::clone(&name_token_service),
+            ),
             list_tokens: ListTokensUsecase::new(
                 network,
                 Arc::clone(&repository),
@@ -608,6 +641,12 @@ mod test_cli_controller {
                 label: "alice".into(),
             })
         );
+        assert_eq!(
+            parse(&["wallet", "token-revoke", "alice"]).unwrap(),
+            wallet_command(WalletCommand::TokenRevoke {
+                label: "alice".into(),
+            })
+        );
     }
 
     #[test]
@@ -641,6 +680,9 @@ mod test_cli_controller {
             "--dry-run"
         ])
         .is_err());
+        assert!(parse(&["wallet", "token-revoke", "alice", "--yes"]).is_err());
+        assert!(parse(&["wallet", "token-revoke", "alice", "--force"]).is_err());
+        assert!(parse(&["wallet", "token-revoke", "alice", "--dry-run"]).is_err());
         assert!(parse(&["nonsense"]).is_err());
     }
 
@@ -1460,5 +1502,45 @@ mod test_cli_controller {
         assert!(token_addr.starts_with("name-token:"), "{token_addr}");
         let token_addr_2 = run(&ctrl, wallet_command(WalletCommand::TokenAddress), "").unwrap();
         assert_eq!(token_addr, token_addr_2);
+    }
+
+    #[test]
+    fn token_revoke_help_documents_semantics_and_propagates_errors() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let wallet_cmd = cmd.find_subcommand_mut("wallet").unwrap();
+        let revoke_cmd = wallet_cmd.find_subcommand_mut("token-revoke").unwrap();
+        let help = revoke_cmd.render_long_help().to_string();
+        assert!(help.contains("first_position"), "{help}");
+        assert!(help.contains("OP_RETURN"), "{help}");
+        assert!(help.contains("Nostr"), "{help}");
+
+        let repository = in_memory_repository();
+        let ctrl = controller(repository);
+        let err = run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenRevoke {
+                label: "a".repeat(521),
+            }),
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CliControllerError::RevokeToken(RevokeTokenUsecaseError::InvalidLabel(_))
+        ));
+
+        let err_missing = run(
+            &ctrl,
+            wallet_command(WalletCommand::TokenRevoke {
+                label: "alice".into(),
+            }),
+            "",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_missing,
+            CliControllerError::RevokeToken(RevokeTokenUsecaseError::WalletNotFound)
+        ));
     }
 }

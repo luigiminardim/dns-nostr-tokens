@@ -1,10 +1,10 @@
 # end_to_end/src/dns_nostr_wallet_e2e
 
 ## Overview
-Black-box end-to-end CLI test suite for `dns_nostr_wallet`, organized by CLI feature (`create_e2e/`, `import_e2e/`, `address_e2e/`, `balance_e2e/`, `send_e2e/`, `token_e2e/`, `token_address_e2e/`, `token_send_e2e/`, `token_list_e2e/`, `dns_publish_e2e/`) with wallet-local harness helpers under `utils/`.
+Black-box end-to-end CLI test suite for `dns_nostr_wallet`, organized by CLI feature (`create_e2e/`, `import_e2e/`, `address_e2e/`, `balance_e2e/`, `send_e2e/`, `token_e2e/`, `token_address_e2e/`, `token_send_e2e/`, `token_revoke_e2e/`, `token_list_e2e/`, `dns_publish_e2e/`) with wallet-local harness helpers under `utils/`.
 
 ## Interface
-- [`mod.rs`](./mod.rs): `pub fn run_all(config: &E2eConfig, bitcoin_client: &RegtestBitcoinClient) -> Result<usize, ScenarioError>` — runs all 10 feature suites sequentially (34 atomic scenarios total).
+- [`mod.rs`](./mod.rs): `pub fn run_all(config: &E2eConfig, bitcoin_client: &RegtestBitcoinClient) -> Result<usize, ScenarioError>` — runs all 11 feature suites sequentially (39 atomic scenarios total).
 - `pub(crate) mod utils`: `TempWalletDir` (`temp_wallet_dir.rs`), `WalletCli` (including `run_with_relay_override`), `BIP39_VECTOR`, `REGTEST_EXTERNAL_0` (`wallet_cli.rs`).
 - `create_e2e/`: `generates_seed_and_sets_0600_permissions`, `rejects_duplicate_wallet`, `rejects_genesis_mismatch_network`, `rejects_invalid_network`.
 - `import_e2e/`: `import_from_cli_args`, `import_from_stdin`, `rejects_invalid_mnemonic_without_leaking_seed`, `recovers_historical_balance`.
@@ -14,6 +14,7 @@ Black-box end-to-end CLI test suite for `dns_nostr_wallet`, organized by CLI fea
 - `token_e2e/`: `mints_sequentially_and_isolates_token_utxos`, `rejects_invalid_label`, `rejects_globally_registered_label`, `rejects_insufficient_funds`.
 - `token_address_e2e/`: `returns_same_address_without_advancing_index`, `advances_after_confirmed_receive_and_mint`, `rejects_uninitialized_wallet_and_unknown_flags`.
 - `token_send_e2e/`: `transfers_confirmed_token_and_blocks_pending_spend`, `transfers_overfunded_token_without_bdk_inputs`, `transfers_generic_empty_and_max_length_labels`, `selects_oldest_duplicate_by_first_position`, `self_transfer_rediscovers_protocol_free_token`, `recovers_from_reorg_and_eviction`, `rejects_invalid_recipient_and_label_inputs`.
+- `token_revoke_e2e/`: `revokes_confirmed_token_self_funded_and_trusts_change`, `co_funds_sub_dust_token_and_rejects_insufficient_funds`, `revokes_generic_empty_and_max_length_labels_and_rejects_errors`, `selects_oldest_duplicate_and_blocks_pending_spend_fallthrough`, `recovers_from_reorg_and_eviction`.
 - `token_list_e2e/`: `lists_empty_pending_confirmed_and_imported_tokens`, `tracks_generic_name_only_tokens_and_auto_updates_on_publish`, `reports_non_root_validity_and_rejects_non_root_publish`, `rejects_uninitialized_wallet_and_unknown_flag`.
 - `dns_publish_e2e/`: `rejects_invalid_inputs_and_unowned_or_pending_tokens`, `rejects_unreachable_relay`, `auto_updates_multi_section_and_reports_relay_failure`.
 

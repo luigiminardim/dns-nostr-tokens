@@ -42,8 +42,9 @@ based on these Name-Tokens.
 - **DNS-Nostr Name-Token Minting, Listing & Sync (implemented)**: Create _DNS-Nostr Name-Tokens_ on the Bitcoin blockchain (`wallet token-mint <label>`), embedding `<label>` and its derived Nostr public key in a P2PKH-locked Token UTXO isolated from Standard UTXOs, list active owned Name-Tokens as JSON (`wallet token-list`), and recover historical generic/DNS-Nostr Token UTXOs on `wallet import` with spend/reorg tracking.
 - **Nostr Integration (implemented)**: Validate and publish RFC 1035 DNS zone files as Nostr kind 1 text notes to a configured Nostr relay (`wallet dns-publish <label> --zone-file <path>`), automatically updating the token's `dns-nostr` section on-chain when missing, malformed, or bound to a different Nostr key (while preserving other protocol sections), outputting compact JSON `{"nostr_event_id":"<64-hex>","bitcoin_txid":"<64-hex>"|null}`, and enabling `dns_nostr_server` to resolve the token's subdomains.
 - **Name-Token Transfer (implemented)**: Transfer ownership of confirmed Name-Tokens to another wallet (`wallet token-send <recipient> <label>`), stripping protocol sections so the recipient can rebind their own `dns-nostr` section via `wallet dns-publish`.
+- **Name-Token Revocation (implemented)**: Permanently revoke a confirmed Name-Token on-chain (`wallet token-revoke <label>`), returning remaining satoshis to standard Bitcoin change without deleting Nostr relay events.
 - **DNS-Nostr Name-Token Management (planned)**:
-  - Standalone `wallet token-update` and `wallet token-revoke` commands.
+  - Standalone `wallet token-update` command.
 
 ### DNS-Nostr Server
 
@@ -63,6 +64,7 @@ cargo run -p dns_nostr_wallet -- wallet address                    # next BIP 84
 cargo run -p dns_nostr_wallet -- wallet balance                    # spendable balance in BTC
 cargo run -p dns_nostr_wallet -- wallet send <ADDRESS> <BTC>       # sign and broadcast a Bitcoin transfer
 cargo run -p dns_nostr_wallet -- wallet token-mint <LABEL>                         # mint a DNS-Nostr Token on Bitcoin
+cargo run -p dns_nostr_wallet -- wallet token-revoke <LABEL>                       # revoke a confirmed Name-Token and return change
 cargo run -p dns_nostr_wallet -- wallet token-list                                   # list active owned Name-Tokens as JSON
 cargo run -p dns_nostr_wallet -- wallet dns-publish <LABEL> --zone-file <PATH>     # publish a DNS zone file to Nostr (auto-updates dns-nostr if needed; outputs JSON)
 ```

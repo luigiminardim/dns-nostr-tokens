@@ -146,6 +146,52 @@ impl fmt::Display for UpdateTransactionError {
 
 impl std::error::Error for UpdateTransactionError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeTransactionError {
+    MissingInputs,
+    PrevoutCountMismatch { expected: usize, actual: usize },
+    UnexpectedSourceOutpoint { expected: OutPoint, actual: OutPoint },
+    MissingSourceInscription,
+    SourceLabelMismatch,
+    UnexpectedInscribedInput { index: usize },
+    MissingOutputs,
+    UnexpectedInscribedOutput { index: usize },
+}
+
+impl fmt::Display for RevokeTransactionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingInputs => write!(formatter, "revoke transaction has no inputs"),
+            Self::PrevoutCountMismatch { expected, actual } => write!(
+                formatter,
+                "spent prevout count mismatch: expected {expected}, got {actual}"
+            ),
+            Self::UnexpectedSourceOutpoint { expected, actual } => write!(
+                formatter,
+                "revoke transaction input 0 spends {actual}, expected {expected}"
+            ),
+            Self::MissingSourceInscription => {
+                write!(formatter, "revoke transaction input 0 prevout carries no inscription")
+            }
+            Self::SourceLabelMismatch => write!(
+                formatter,
+                "revoke transaction input 0 prevout label does not match expected label"
+            ),
+            Self::UnexpectedInscribedInput { index } => write!(
+                formatter,
+                "revoke transaction input {index} unexpectedly spends an inscribed output"
+            ),
+            Self::MissingOutputs => write!(formatter, "revoke transaction has no outputs"),
+            Self::UnexpectedInscribedOutput { index } => write!(
+                formatter,
+                "revoke transaction output {index} unexpectedly carries an inscription"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RevokeTransactionError {}
+
 impl NameToken {
     pub fn new(label: Label, events: Vec<NameTokenEvent>) -> NameToken {
         NameToken { label, events }
@@ -320,34 +366,32 @@ impl NameToken {
         spent_prevouts: &[TxOut],
         tx: &Transaction,
     ) -> Result<(), UpdateTransactionError> {
-        let Some(source_input) = tx.input.first() else {
-            return Err(UpdateTransactionError::MissingInputs);
-        };
-        if spent_prevouts.len() != tx.input.len() {
-            return Err(UpdateTransactionError::PrevoutCountMismatch {
-                expected: tx.input.len(),
-                actual: spent_prevouts.len(),
-            });
-        }
-        if source_input.previous_output != expected_source_outpoint {
-            return Err(UpdateTransactionError::UnexpectedSourceOutpoint {
-                expected: expected_source_outpoint,
-                actual: source_input.previous_output,
-            });
-        }
-        let Some(source_inscription) = Inscription::from_txout(&spent_prevouts[0]) else {
-            return Err(UpdateTransactionError::MissingSourceInscription);
-        };
-        if source_inscription.label != expected.label {
-            return Err(UpdateTransactionError::SourceLabelMismatch);
-        }
-        for (offset, prevout) in spent_prevouts[1..].iter().enumerate() {
-            if Inscription::from_txout(prevout).is_some() {
-                return Err(UpdateTransactionError::UnexpectedInscribedInput {
-                    index: offset + 1,
-                });
+        Self::verify_source_and_tail_inputs(
+            expected_source_outpoint,
+            &expected.label,
+            spent_prevouts,
+            tx,
+        )
+        .map_err(|err| match err {
+            TokenSourceInputValidationError::MissingInputs => {
+                UpdateTransactionError::MissingInputs
             }
-        }
+            TokenSourceInputValidationError::PrevoutCountMismatch { expected, actual } => {
+                UpdateTransactionError::PrevoutCountMismatch { expected, actual }
+            }
+            TokenSourceInputValidationError::UnexpectedSourceOutpoint { expected, actual } => {
+                UpdateTransactionError::UnexpectedSourceOutpoint { expected, actual }
+            }
+            TokenSourceInputValidationError::MissingSourceInscription => {
+                UpdateTransactionError::MissingSourceInscription
+            }
+            TokenSourceInputValidationError::SourceLabelMismatch => {
+                UpdateTransactionError::SourceLabelMismatch
+            }
+            TokenSourceInputValidationError::UnexpectedInscribedInput { index } => {
+                UpdateTransactionError::UnexpectedInscribedInput { index }
+            }
+        })?;
         Self::verify_token_output_and_tail(expected, tx).map_err(|err| match err {
             TokenOutputValidationError::MissingTokenOutput => {
                 UpdateTransactionError::MissingTokenOutput
@@ -362,6 +406,86 @@ impl NameToken {
                 UpdateTransactionError::UnexpectedInscribedOutput { index }
             }
         })
+    }
+
+    pub fn verify_revoke_transaction(
+        expected_source_outpoint: OutPoint,
+        expected_label: &Label,
+        spent_prevouts: &[TxOut],
+        tx: &Transaction,
+    ) -> Result<(), RevokeTransactionError> {
+        Self::verify_source_and_tail_inputs(
+            expected_source_outpoint,
+            expected_label,
+            spent_prevouts,
+            tx,
+        )
+        .map_err(|err| match err {
+            TokenSourceInputValidationError::MissingInputs => {
+                RevokeTransactionError::MissingInputs
+            }
+            TokenSourceInputValidationError::PrevoutCountMismatch { expected, actual } => {
+                RevokeTransactionError::PrevoutCountMismatch { expected, actual }
+            }
+            TokenSourceInputValidationError::UnexpectedSourceOutpoint { expected, actual } => {
+                RevokeTransactionError::UnexpectedSourceOutpoint { expected, actual }
+            }
+            TokenSourceInputValidationError::MissingSourceInscription => {
+                RevokeTransactionError::MissingSourceInscription
+            }
+            TokenSourceInputValidationError::SourceLabelMismatch => {
+                RevokeTransactionError::SourceLabelMismatch
+            }
+            TokenSourceInputValidationError::UnexpectedInscribedInput { index } => {
+                RevokeTransactionError::UnexpectedInscribedInput { index }
+            }
+        })?;
+        if tx.output.is_empty() {
+            return Err(RevokeTransactionError::MissingOutputs);
+        }
+        for (index, output) in tx.output.iter().enumerate() {
+            if Inscription::from_txout(output).is_some() {
+                return Err(RevokeTransactionError::UnexpectedInscribedOutput { index });
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_source_and_tail_inputs(
+        expected_source_outpoint: OutPoint,
+        expected_label: &Label,
+        spent_prevouts: &[TxOut],
+        tx: &Transaction,
+    ) -> Result<(), TokenSourceInputValidationError> {
+        let Some(source_input) = tx.input.first() else {
+            return Err(TokenSourceInputValidationError::MissingInputs);
+        };
+        if spent_prevouts.len() != tx.input.len() {
+            return Err(TokenSourceInputValidationError::PrevoutCountMismatch {
+                expected: tx.input.len(),
+                actual: spent_prevouts.len(),
+            });
+        }
+        if source_input.previous_output != expected_source_outpoint {
+            return Err(TokenSourceInputValidationError::UnexpectedSourceOutpoint {
+                expected: expected_source_outpoint,
+                actual: source_input.previous_output,
+            });
+        }
+        let Some(source_inscription) = Inscription::from_txout(&spent_prevouts[0]) else {
+            return Err(TokenSourceInputValidationError::MissingSourceInscription);
+        };
+        if &source_inscription.label != expected_label {
+            return Err(TokenSourceInputValidationError::SourceLabelMismatch);
+        }
+        for (offset, prevout) in spent_prevouts[1..].iter().enumerate() {
+            if Inscription::from_txout(prevout).is_some() {
+                return Err(TokenSourceInputValidationError::UnexpectedInscribedInput {
+                    index: offset + 1,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn verify_token_output_and_tail(
@@ -401,6 +525,15 @@ impl NameToken {
     pub fn undo_block_events(&mut self, block_id: BlockId) {
         self.events.retain(|event| event.position().block_id() != block_id);
     }
+}
+
+enum TokenSourceInputValidationError {
+    MissingInputs,
+    PrevoutCountMismatch { expected: usize, actual: usize },
+    UnexpectedSourceOutpoint { expected: OutPoint, actual: OutPoint },
+    MissingSourceInscription,
+    SourceLabelMismatch,
+    UnexpectedInscribedInput { index: usize },
 }
 
 enum TokenOutputValidationError {
@@ -1004,6 +1137,152 @@ mod test_name_token {
                 &inscribed_out1
             ),
             Err(UpdateTransactionError::UnexpectedInscribedOutput { index: 1 })
+        );
+    }
+
+    #[test]
+    fn should_accept_valid_one_input_and_multi_input_revoke_transactions() {
+        let source_outpoint = OutPoint {
+            txid: Txid::from_byte_array([1; 32]),
+            vout: 0,
+        };
+        let label = Label::try_from(b"alice".as_slice()).unwrap();
+        let source_with_protocol = TxOut {
+            value: Amount::from_sat(579),
+            script_pubkey: inscription(b"alice", &[b"dns-nostr"])
+                .to_script_pubkey(&ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()))
+                .unwrap(),
+        };
+
+        let one_to_one = build_tx(1, vec![plain_output()]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[source_with_protocol.clone()],
+                &one_to_one,
+            ),
+            Ok(())
+        );
+
+        let two_to_one = build_tx(2, vec![plain_output()]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[source_with_protocol, plain_output()],
+                &two_to_one,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn should_reject_invalid_revoke_transaction_layouts() {
+        let source_outpoint = OutPoint {
+            txid: Txid::from_byte_array([1; 32]),
+            vout: 0,
+        };
+        let wrong_outpoint = OutPoint {
+            txid: Txid::from_byte_array([9; 32]),
+            vout: 0,
+        };
+        let label = Label::try_from(b"alice".as_slice()).unwrap();
+
+        let no_inputs = build_tx(0, vec![plain_output()]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(source_outpoint, &label, &[], &no_inputs),
+            Err(RevokeTransactionError::MissingInputs)
+        );
+
+        let two_inputs = build_tx(2, vec![plain_output()]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"alice")],
+                &two_inputs,
+            ),
+            Err(RevokeTransactionError::PrevoutCountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                wrong_outpoint,
+                &label,
+                &[inscribed_output(b"alice"), plain_output()],
+                &two_inputs,
+            ),
+            Err(RevokeTransactionError::UnexpectedSourceOutpoint {
+                expected: wrong_outpoint,
+                actual: source_outpoint,
+            })
+        );
+
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[plain_output(), plain_output()],
+                &two_inputs,
+            ),
+            Err(RevokeTransactionError::MissingSourceInscription)
+        );
+
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"bob"), plain_output()],
+                &two_inputs,
+            ),
+            Err(RevokeTransactionError::SourceLabelMismatch)
+        );
+
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"alice"), inscribed_output(b"bob")],
+                &two_inputs,
+            ),
+            Err(RevokeTransactionError::UnexpectedInscribedInput { index: 1 })
+        );
+
+        let no_outputs = build_tx(1, vec![]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"alice")],
+                &no_outputs,
+            ),
+            Err(RevokeTransactionError::MissingOutputs)
+        );
+
+        let inscribed_out0 = build_tx(1, vec![inscribed_output(b"alice")]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"alice")],
+                &inscribed_out0,
+            ),
+            Err(RevokeTransactionError::UnexpectedInscribedOutput { index: 0 })
+        );
+
+        let inscribed_out1 = build_tx(1, vec![plain_output(), inscribed_output(b"alice")]);
+        assert_eq!(
+            NameToken::verify_revoke_transaction(
+                source_outpoint,
+                &label,
+                &[inscribed_output(b"alice")],
+                &inscribed_out1,
+            ),
+            Err(RevokeTransactionError::UnexpectedInscribedOutput { index: 1 })
         );
     }
 }

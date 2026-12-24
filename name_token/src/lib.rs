@@ -13,7 +13,8 @@ pub use in_memory_name_token_repository::InMemoryNameTokenRepository;
 pub use inscription::{Inscription, InscriptionScriptError, InscriptionSection};
 pub use label::Label;
 pub use name_token::{
-    MintTransactionError, NameToken, NameTokenEvent, UpdateNameTokenError, UpdateTransactionError,
+    MintTransactionError, NameToken, NameTokenEvent, RevokeTransactionError, UpdateNameTokenError,
+    UpdateTransactionError,
 };
 pub use name_token_repository::{NameTokenRepository, NameTokenRepositoryError};
 pub use name_token_service::{NameTokenService, NameTokenServiceError};

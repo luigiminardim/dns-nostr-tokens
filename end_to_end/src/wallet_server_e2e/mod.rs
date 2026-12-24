@@ -1,5 +1,7 @@
 mod import_recovers_token_and_updates_dns;
 mod mint_publish_and_resolve_dns;
+mod revoke_root_promotes_competing_token_dns;
+mod revoke_stops_dns_resolution_and_returns_nxdomain;
 mod transfer_auto_updates_and_resolves_dns;
 mod transfer_revokes_dns_and_resolves_nxdomain;
 
@@ -61,6 +63,26 @@ async fn run_scenarios(
     passed += report_step(
         "wallet_server::transfer_auto_updates_and_resolves_dns",
         transfer_auto_updates_and_resolves_dns::run(
+            config,
+            dns_client,
+            wallet_cli,
+            bitcoin_client,
+        )
+        .await,
+    )?;
+    passed += report_step(
+        "wallet_server::revoke_stops_dns_resolution_and_returns_nxdomain",
+        revoke_stops_dns_resolution_and_returns_nxdomain::run(
+            config,
+            dns_client,
+            wallet_cli,
+            bitcoin_client,
+        )
+        .await,
+    )?;
+    passed += report_step(
+        "wallet_server::revoke_root_promotes_competing_token_dns",
+        revoke_root_promotes_competing_token_dns::run(
             config,
             dns_client,
             wallet_cli,

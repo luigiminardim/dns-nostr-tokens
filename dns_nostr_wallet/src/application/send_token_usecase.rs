@@ -4,7 +4,6 @@ use crate::domain::name_token_address::{NameTokenAddress, NameTokenAddressError}
 use crate::domain::name_token_wallet_repository::{
     NameTokenWalletRepository, WalletRepositoryError,
 };
-use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, Network, OutPoint, Txid};
 use name_token::{NameTokenService, NameTokenServiceError, ScriptPushError};
 use std::fmt;
@@ -113,13 +112,6 @@ impl SendTokenUsecase {
 
         Ok(txid)
     }
-
-    fn format_label(label: &name_token::Label) -> String {
-        match std::str::from_utf8(label.as_bytes()) {
-            Ok(text) if !text.chars().any(char::is_control) => text.to_owned(),
-            _ => format!("0x{}", label.as_bytes().to_lower_hex_string()),
-        }
-    }
 }
 
 impl From<WalletRepositoryError> for SendTokenUsecaseError {
@@ -189,22 +181,22 @@ impl fmt::Display for SendTokenUsecaseError {
             Self::TokenNotFound(label) => write!(
                 formatter,
                 "no token found in this wallet for label `{}`",
-                SendTokenUsecase::format_label(label)
+                WalletError::format_label(label)
             ),
             Self::TokenPendingConfirmation(label) => write!(
                 formatter,
                 "token for label `{}` is pending confirmation; wait for at least 1 Bitcoin confirmation",
-                SendTokenUsecase::format_label(label)
+                WalletError::format_label(label)
             ),
             Self::TokenSpent(label) => write!(
                 formatter,
-                "token for label `{}` has been spent",
-                SendTokenUsecase::format_label(label)
+                "token for label `{}` has been spent (transferred or revoked)",
+                WalletError::format_label(label)
             ),
             Self::TokenEvicted(label) => write!(
                 formatter,
                 "unconfirmed token transaction for label `{}` was evicted from the mempool",
-                SendTokenUsecase::format_label(label)
+                WalletError::format_label(label)
             ),
             Self::TokenPendingSpend {
                 label,
@@ -213,12 +205,12 @@ impl fmt::Display for SendTokenUsecaseError {
             } => write!(
                 formatter,
                 "token for label `{}` (outpoint {outpoint}) has a pending unconfirmed spend ({spending_txid}); wait for confirmation or mempool eviction",
-                SendTokenUsecase::format_label(label)
+                WalletError::format_label(label)
             ),
             Self::GlobalTokenIndexInconsistent { label, outpoint } => write!(
                 formatter,
                 "local wallet token for label `{}` (outpoint {outpoint}) is missing from the global Name-Token index; delete `name-tokens.sqlite*` and re-sync",
-                SendTokenUsecase::format_label(label)
+                WalletError::format_label(label)
             ),
             Self::InsufficientFunds {
                 needed,

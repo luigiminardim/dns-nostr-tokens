@@ -100,6 +100,10 @@ impl<'a> WalletCli<'a> {
         self.run_ok(wallet_dir, &["wallet", "token-send", recipient, label], None)
     }
 
+    pub fn token_revoke(&self, wallet_dir: &Path, label: &str) -> Result<String, String> {
+        self.run_ok(wallet_dir, &["wallet", "token-revoke", label], None)
+    }
+
     pub fn run_with_relay_override(
         &self,
         wallet_dir: &Path,

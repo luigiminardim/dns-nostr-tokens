@@ -4,7 +4,7 @@ Cross-binary end-to-end scenarios verifying `dns_nostr_wallet` minting, historic
 
 ## Interface
 
-- `run_all(config: &E2eConfig, bitcoin_client: &RegtestBitcoinClient) -> Result<usize, ScenarioError>` — starts `ManagedServer`, runs `mint_publish_and_resolve_dns`, `import_recovers_token_and_updates_dns`, `transfer_revokes_dns_and_resolves_nxdomain`, and `transfer_auto_updates_and_resolves_dns`, dumps server `stderr` on failure, and stops the server process on exit.
+- `run_all(config: &E2eConfig, bitcoin_client: &RegtestBitcoinClient) -> Result<usize, ScenarioError>` — starts `ManagedServer`, runs `mint_publish_and_resolve_dns`, `import_recovers_token_and_updates_dns`, `transfer_revokes_dns_and_resolves_nxdomain`, `transfer_auto_updates_and_resolves_dns`, `revoke_stops_dns_resolution_and_returns_nxdomain`, and `revoke_root_promotes_competing_token_dns`, dumps server `stderr` on failure, and stops the server process on exit.
 
 ## Invariants
 

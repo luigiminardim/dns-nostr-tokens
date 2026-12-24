@@ -88,7 +88,10 @@ impl RpcBlockchainAdapter {
             error,
             bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(rpc_error))
                 if rpc_error.code == RPC_VERIFY_REJECTED
-                    && rpc_error.message.to_ascii_lowercase().contains("scriptpubkey")
+                    && {
+                        let msg = rpc_error.message.to_ascii_lowercase();
+                        msg.contains("scriptpubkey") || msg.contains("nonstandard-inputs")
+                    }
         ) {
             format!(
                 "{base} (hint: bare Name-Token inscription scripts are non-standard and require Bitcoin Core `-acceptnonstdtxn=1` on regtest)"
@@ -363,6 +366,19 @@ mod test_rpc_blockchain_adapter {
         ));
         let formatted = RpcBlockchainAdapter::format_broadcast_error(&scriptpubkey_rejection);
         assert!(formatted.contains("-acceptnonstdtxn=1"), "{formatted}");
+
+        let nonstandard_inputs = bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(
+            jsonrpc::error::RpcError {
+                code: -26,
+                message: "nonstandard-inputs".to_string(),
+                data: None,
+            },
+        ));
+        let formatted_inputs = RpcBlockchainAdapter::format_broadcast_error(&nonstandard_inputs);
+        assert!(
+            formatted_inputs.contains("-acceptnonstdtxn=1"),
+            "{formatted_inputs}"
+        );
 
         let dust_rejection = bitcoincore_rpc::Error::JsonRpc(jsonrpc::Error::Rpc(
             jsonrpc::error::RpcError {
